@@ -1,5 +1,5 @@
 import { normalizeResumeData } from "./resumeData";
-import type { ResumeData, ResumeItem } from "./types";
+import type { PdfLayoutAnalysis, ResumeData, ResumeItem } from "./types";
 
 export type PdfLine = {
   text: string;
@@ -28,10 +28,13 @@ export type PdfLayout = {
   dots: PdfDot[];
   y: number;
   fontSize: number;
+  analysis: PdfLayoutAnalysis;
 };
 
 export const PDF_PAGE_WIDTH = 595.28;
 export const PDF_PAGE_HEIGHT = 841.89;
+export const PDF_MIN_FONT_SIZE = 8;
+export const PDF_MAX_FONT_SIZE = 10.2;
 const pageWidth = PDF_PAGE_WIDTH;
 const pageHeight = PDF_PAGE_HEIGHT;
 const marginX = 32;
@@ -68,8 +71,19 @@ type TtfDescriptor = {
 
 let fontCache: Promise<Record<PdfLine["font"], PdfFontSource>> | null = null;
 
+export class PdfOverflowError extends Error {
+  readonly analysis: PdfLayoutAnalysis;
+
+  constructor(analysis: PdfLayoutAnalysis) {
+    super(`This resume does not fit on one page at the minimum ${PDF_MIN_FONT_SIZE}pt font size.`);
+    this.name = "PdfOverflowError";
+    this.analysis = analysis;
+  }
+}
+
 export async function buildPdf(data: ResumeData) {
   const state = buildResumeLayout(data);
+  if (!state.analysis.fitsOnePage) throw new PdfOverflowError(state.analysis);
   const content = renderContent(state);
   const fonts = await loadPdfFonts();
   return buildPdfDocument(content, fonts);
@@ -77,22 +91,32 @@ export async function buildPdf(data: ResumeData) {
 
 export function buildResumeLayout(data: ResumeData) {
   const normalized = normalizeResumeData(data);
-  const fontSize = fitFontSize(normalized);
-  return layoutResume(normalized, fontSize);
+  return fitResumeLayout(normalized);
 }
 
-function fitFontSize(data: ResumeData) {
-  let low = 4.8;
-  let high = 10.2;
+export function analyzePdfLayout(data: ResumeData): PdfLayoutAnalysis {
+  return buildResumeLayout(data).analysis;
+}
 
-  for (let index = 0; index < 12; index += 1) {
+function fitResumeLayout(data: ResumeData) {
+  const minimumLayout = layoutResume(data, PDF_MIN_FONT_SIZE);
+  if (!fitsOnPage(minimumLayout)) return withAnalysis(minimumLayout);
+
+  const maximumLayout = layoutResume(data, PDF_MAX_FONT_SIZE);
+  if (fitsOnPage(maximumLayout)) return withAnalysis(maximumLayout);
+
+  let low = PDF_MIN_FONT_SIZE;
+  let high = PDF_MAX_FONT_SIZE;
+
+  for (let index = 0; index < 14; index += 1) {
     const mid = (low + high) / 2;
     const state = layoutResume(data, mid);
-    if (state.y >= marginBottom) low = mid;
+    if (fitsOnPage(state)) low = mid;
     else high = mid;
   }
 
-  return low;
+  // Round down so the displayed/exported size never crosses the fit boundary.
+  return withAnalysis(layoutResume(data, Math.floor(low * 100) / 100));
 }
 
 function layoutResume(data: ResumeData, fontSize: number) {
@@ -102,6 +126,7 @@ function layoutResume(data: ResumeData, fontSize: number) {
     dots: [],
     y: pageHeight - marginTop,
     fontSize,
+    analysis: emptyAnalysis(fontSize),
   };
 
   const nameSize = fontSize * 1.85;
@@ -149,6 +174,38 @@ function layoutResume(data: ResumeData, fontSize: number) {
   }
 
   return state;
+}
+
+function fitsOnPage(layout: PdfLayout) {
+  return layout.y >= marginBottom;
+}
+
+function withAnalysis(layout: PdfLayout) {
+  const availableHeight = pageHeight - marginTop - marginBottom;
+  const usedHeight = pageHeight - marginTop - layout.y;
+  const overflowByPoints = Math.max(0, marginBottom - layout.y);
+  const ratio = usedHeight / availableHeight;
+  const fitsOnePage = overflowByPoints === 0;
+  layout.analysis = {
+    fitsOnePage,
+    fontSize: layout.fontSize,
+    density: fitsOnePage ? (ratio <= 0.88 ? "comfortable" : "tight") : "overflow",
+    usedHeight,
+    availableHeight,
+    overflowByPoints,
+  };
+  return layout;
+}
+
+function emptyAnalysis(fontSize: number): PdfLayoutAnalysis {
+  return {
+    fitsOnePage: true,
+    fontSize,
+    density: "comfortable",
+    usedHeight: 0,
+    availableHeight: pageHeight - marginTop - marginBottom,
+    overflowByPoints: 0,
+  };
 }
 
 function section(state: PdfLayout, title: string) {

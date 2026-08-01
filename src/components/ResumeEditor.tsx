@@ -4,12 +4,39 @@ import { ChangeEvent, useEffect, useMemo, useRef, useState } from "react";
 
 import { cloneStarterResume } from "@/lib/defaultResume";
 import { buildDocx } from "@/lib/docx";
-import { buildPdf, buildResumeLayout, PDF_PAGE_HEIGHT, PDF_PAGE_WIDTH } from "@/lib/pdf";
+import { analyzeJobKeywordCoverage } from "@/lib/jobBrief";
+import {
+  buildPdf,
+  buildResumeLayout,
+  PdfOverflowError,
+  PDF_MIN_FONT_SIZE,
+  PDF_PAGE_HEIGHT,
+  PDF_PAGE_WIDTH,
+} from "@/lib/pdf";
 import { normalizeResumeData } from "@/lib/resumeData";
-import type { EducationItem, ResumeData, ResumeItem, ResumeListItem, ResumeVersion } from "@/lib/types";
-
-const STORAGE_KEY = "ats-resume-editor-versions";
-const NEXT_ID_KEY = "ats-resume-editor-next-id";
+import { analyzeResumeHealth } from "@/lib/resumeHealth";
+import type {
+  ApplicationBrief,
+  EducationItem,
+  ResumeData,
+  ResumeHealth,
+  ResumeItem,
+  ResumeListItem,
+  ResumeVersion,
+  WorkspaceStateV1,
+} from "@/lib/types";
+import {
+  archiveWorkspaceRecovery,
+  createWorkspaceState,
+  emptyApplicationBrief,
+  normalizeApplicationBrief,
+  parseWorkspaceBackup,
+  readWorkspace,
+  restoreWorkspaceBackup,
+  serializeWorkspaceBackup,
+  type WorkspaceRecovery,
+  writeWorkspace,
+} from "@/lib/workspace";
 const RESUME_SECTION_LINKS = [
   { id: "section-header", label: "Header" },
   { id: "section-summary", label: "Summary" },
@@ -60,10 +87,33 @@ function safeName(value: string) {
   return value.replace(/[^a-z0-9-_]+/gi, "_").replace(/^_+|_+$/g, "") || "resume";
 }
 
+function trapFocus(event: KeyboardEvent, container: HTMLElement) {
+  const focusable = Array.from(
+    container.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ),
+  ).filter((element) => !element.hidden && element.getAttribute("aria-hidden") !== "true");
+  if (focusable.length === 0) {
+    event.preventDefault();
+    container.focus();
+    return;
+  }
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
 function versionSignature(version: {
   profileName: string;
   targetRole: string;
   applicationCompany?: string;
+  applicationBrief?: ApplicationBrief;
   name: string;
   data: ResumeData;
 }) {
@@ -71,6 +121,7 @@ function versionSignature(version: {
     profileName: version.profileName,
     targetRole: version.targetRole,
     applicationCompany: version.applicationCompany ?? "",
+    applicationBrief: version.applicationBrief ?? { jobDescription: "", performanceEvidence: "", sourceUrl: "" },
     name: version.name,
     data: normalizeResumeData(version.data),
   });
@@ -87,24 +138,41 @@ function contactInputProps(field: keyof ResumeData["contact"]) {
 
 export function ResumeEditor() {
   const [storedVersions, setStoredVersions] = useState<ResumeVersion[]>([]);
+  const [workspaceState, setWorkspaceState] = useState<WorkspaceStateV1 | null>(null);
+  const [workspaceRecovery, setWorkspaceRecovery] = useState<WorkspaceRecovery | null>(null);
+  const [invalidVersionCount, setInvalidVersionCount] = useState(0);
   const [versions, setVersions] = useState<ResumeListItem[]>([]);
   const [current, setCurrent] = useState<ResumeVersion | null>(null);
   const [profileName, setProfileName] = useState("General");
   const [targetRole, setTargetRole] = useState("General");
   const [applicationCompany, setApplicationCompany] = useState("");
+  const [applicationBrief, setApplicationBrief] = useState<ApplicationBrief>(() => emptyApplicationBrief());
   const [versionName, setVersionName] = useState("Untitled Resume");
   const [data, setData] = useState<ResumeData | null>(null);
   const [status, setStatus] = useState("Loading");
+  const [saveState, setSaveState] = useState<"loading" | "editing" | "saving" | "saved" | "error">("loading");
   const [activeTab, setActiveTab] = useState<"content" | "notes" | "aiPrompt">("content");
   const [aiVersionId, setAiVersionId] = useState<number | null>(null);
   const [isWorking, setIsWorking] = useState(false);
   const [isRailHidden, setIsRailHidden] = useState(false);
   const [isPreviewExpanded, setIsPreviewExpanded] = useState(false);
   const [isImportPanelOpen, setIsImportPanelOpen] = useState(false);
+  const [activeMenu, setActiveMenu] = useState<"export" | "more" | null>(null);
+  const [isMobileRailOpen, setIsMobileRailOpen] = useState(false);
+  const [previewZoom, setPreviewZoom] = useState<"fit" | "100" | "125">("fit");
   const [importMode, setImportMode] = useState<"file" | "raw">("file");
   const [rawImportText, setRawImportText] = useState("");
+  const [pendingImport, setPendingImport] = useState<ImportedResume | null>(null);
+  const [pendingImportName, setPendingImportName] = useState("");
   const importRef = useRef<HTMLInputElement>(null);
+  const workspaceImportRef = useRef<HTMLInputElement>(null);
+  const workspaceRef = useRef<WorkspaceStateV1 | null>(null);
+  const restoreModeRef = useRef<"merge" | "replace">("merge");
   const previewCloseRef = useRef<HTMLButtonElement>(null);
+  const previewReturnRef = useRef<HTMLButtonElement | null>(null);
+  const importOpenRef = useRef<HTMLButtonElement>(null);
+  const previewDialogRef = useRef<HTMLElement>(null);
+  const importDialogRef = useRef<HTMLElement>(null);
   const actionLockRef = useRef(false);
   const lastAddAtRef = useRef(0);
 
@@ -117,24 +185,37 @@ export function ResumeEditor() {
             profileName,
             targetRole,
             applicationCompany,
+            applicationBrief,
             name: versionName,
             data,
           })
         : "",
-    [applicationCompany, data, profileName, targetRole, versionName],
+    [applicationBrief, applicationCompany, data, profileName, targetRole, versionName],
   );
   const hasUnsavedChanges = Boolean(data && (!current || draftSignature !== savedSignature));
-  const statusLabel = isWorking
-    ? `${status}...`
-    : hasUnsavedChanges
-      ? "Unsaved changes"
-      : status === "Ready" || status === "Saved"
-        ? "Saved locally"
-        : status;
+  const statusLabel =
+    saveState === "editing"
+      ? "Editing"
+      : saveState === "saving"
+        ? "Saving"
+        : saveState === "error"
+          ? "Save failed"
+          : saveState === "saved"
+            ? "Saved locally"
+            : status;
 
   useEffect(() => {
     void loadVersions();
   }, []);
+
+  useEffect(() => {
+    if (!current || !data || !hasUnsavedChanges || isWorking) return undefined;
+    setSaveState("editing");
+    const timer = window.setTimeout(() => {
+      saveVersion({ quiet: true });
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [current?.id, draftSignature, hasUnsavedChanges, isWorking]);
 
   useEffect(() => {
     if (!hasUnsavedChanges) return undefined;
@@ -151,24 +232,104 @@ export function ResumeEditor() {
   useEffect(() => {
     if (!isPreviewExpanded) return undefined;
 
-    previewCloseRef.current?.focus();
+    document.body.style.overflow = "hidden";
+    window.requestAnimationFrame(() => previewCloseRef.current?.focus());
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setIsPreviewExpanded(false);
+      if (event.key === "Tab" && previewDialogRef.current) trapFocus(event, previewDialogRef.current);
     };
 
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = "";
+      window.removeEventListener("keydown", handleKeyDown);
+      previewReturnRef.current?.focus();
+    };
   }, [isPreviewExpanded]);
 
-  async function loadVersions(selectId?: number) {
-    const storedVersions = ensureLocalVersions();
-    setStoredVersions(storedVersions);
-    setVersions(toListItems(storedVersions));
-    const id = selectId ?? storedVersions[0]?.id;
-    if (id) loadVersion(id, storedVersions);
+  useEffect(() => {
+    if (!isImportPanelOpen) return undefined;
+
+    document.body.style.overflow = "hidden";
+    window.requestAnimationFrame(() => importDialogRef.current?.querySelector<HTMLElement>("button, input, textarea")?.focus());
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setIsImportPanelOpen(false);
+      if (event.key === "Tab" && importDialogRef.current) trapFocus(event, importDialogRef.current);
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.body.style.overflow = "";
+      window.removeEventListener("keydown", handleKeyDown);
+      importOpenRef.current?.focus();
+    };
+  }, [isImportPanelOpen]);
+
+  useEffect(() => {
+    if (!activeMenu) return undefined;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Element) || !event.target.closest(".command-menu")) setActiveMenu(null);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setActiveMenu(null);
+    };
+    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [activeMenu]);
+
+  function openPreview(event: React.MouseEvent<HTMLButtonElement>) {
+    previewReturnRef.current = event.currentTarget;
+    setIsPreviewExpanded(true);
   }
 
-  function loadVersion(id: number, sourceVersions = readVersions()) {
+  function applyWorkspaceState(state: WorkspaceStateV1) {
+    workspaceRef.current = state;
+    setWorkspaceState(state);
+    setStoredVersions(state.versions);
+    setVersions(toListItems(state.versions));
+  }
+
+  async function loadVersions(selectId?: number) {
+    try {
+      const result = readWorkspace();
+      setWorkspaceRecovery(result.recovery);
+      setInvalidVersionCount(result.invalidEntries.length);
+
+      if (result.status === "recovery_required") {
+        setStatus("Recovery required");
+        setSaveState("error");
+        return;
+      }
+
+      let state = result.state;
+      let storageFailed = false;
+      if (!state || state.versions.length === 0) {
+        const seeded = createWorkspaceState(makeSeedVersions(), 5);
+        try {
+          state = writeWorkspace(seeded);
+        } catch {
+          state = seeded;
+          storageFailed = true;
+        }
+      }
+      applyWorkspaceState(state);
+      const id = selectId ?? state.versions[0]?.id;
+      if (id) loadVersion(id, state.versions);
+      if (storageFailed) {
+        setStatus("Local storage is unavailable");
+        setSaveState("error");
+      }
+    } catch (error) {
+      setStatus(error instanceof Error ? `Startup failed: ${error.message}` : "Startup failed");
+      setSaveState("error");
+    }
+  }
+
+  function loadVersion(id: number, sourceVersions = workspaceRef.current?.versions ?? storedVersions) {
     setStatus("Loading version");
     setStoredVersions(sourceVersions);
     const version = sourceVersions.find((item) => item.id === id);
@@ -180,35 +341,51 @@ export function ResumeEditor() {
     setProfileName(version.profileName);
     setTargetRole(version.targetRole);
     setApplicationCompany(version.applicationCompany ?? "");
+    setApplicationBrief(version.applicationBrief ?? emptyApplicationBrief());
     setVersionName(version.name);
     setData(normalizeResumeData(version.data));
     setAiVersionId(version.id);
     setStatus("Ready");
+    setSaveState("saved");
   }
 
-  function createBlank(profile: string, role: string, name: string, sourceData?: ResumeData, company = "") {
+  function switchVersion(id: number) {
+    if (current?.id === id) return;
+    if (hasUnsavedChanges && !saveVersion({ quiet: true })) return;
+    loadVersion(id, workspaceRef.current?.versions ?? storedVersions);
+    setIsMobileRailOpen(false);
+  }
+
+  function createBlank(
+    profile: string,
+    role: string,
+    name: string,
+    sourceData?: ResumeData,
+    company = "",
+    brief: ApplicationBrief = emptyApplicationBrief(),
+  ) {
     if (actionLockRef.current) return;
+    if (hasUnsavedChanges && !saveVersion({ quiet: true })) return;
     actionLockRef.current = true;
     setIsWorking(true);
     try {
-      const versions = readVersions();
+      const base = workspaceRef.current ?? createWorkspaceState([]);
       const now = timestamp();
       const version: ResumeVersion = {
-        id: nextId(),
+        id: base.nextId,
         profileId: 0,
         profileName: profile,
         targetRole: role,
         applicationCompany: company,
+        applicationBrief: brief,
         name,
         data: normalizeResumeData(sourceData ?? cloneStarterResume(role)),
         createdAt: now,
         updatedAt: now,
       };
-      const nextVersions = [version, ...versions];
-      writeVersions(nextVersions);
-      setStoredVersions(nextVersions);
-      setVersions(toListItems(nextVersions));
-      loadVersion(version.id, nextVersions);
+      const persisted = writeWorkspace({ ...base, nextId: base.nextId + 1, versions: [version, ...base.versions] });
+      applyWorkspaceState(persisted);
+      loadVersion(version.id, persisted.versions);
       setStatus("Created");
     } catch {
       setStatus("Create failed");
@@ -230,44 +407,58 @@ export function ResumeEditor() {
       minute: "2-digit",
     });
     const nextName = `Resume Version ${stamp}`;
-    createBlank(profileName || "General", targetRole || "General", nextName, data ?? undefined, applicationCompany);
+    createBlank(
+      profileName || "General",
+      targetRole || "General",
+      nextName,
+      data ?? undefined,
+      applicationCompany,
+      applicationBrief,
+    );
   }
 
-  function saveVersion() {
+  function saveVersion(options: { quiet?: boolean } = {}) {
     if (!data || actionLockRef.current) return null;
     actionLockRef.current = true;
-    setIsWorking(true);
+    if (!options.quiet) setIsWorking(true);
     try {
       setStatus("Saving");
-      const versions = readVersions();
+      setSaveState("saving");
+      const base = workspaceRef.current ?? createWorkspaceState([]);
       const now = timestamp();
       const version: ResumeVersion = {
-        id: current?.id ?? nextId(),
+        id: current?.id ?? base.nextId,
         profileId: current?.profileId ?? 0,
         profileName,
         targetRole,
         applicationCompany,
+        applicationBrief,
         name: versionName,
         data: normalizeResumeData(data),
         createdAt: current?.createdAt ?? now,
         updatedAt: now,
       };
-      const exists = versions.some((item) => item.id === version.id);
+      const exists = base.versions.some((item) => item.id === version.id);
       const nextVersions = exists
-        ? versions.map((item) => (item.id === version.id ? version : item))
-        : [version, ...versions];
-      writeVersions(nextVersions);
+        ? base.versions.map((item) => (item.id === version.id ? version : item))
+        : [version, ...base.versions];
+      const persisted = writeWorkspace({
+        ...base,
+        nextId: exists ? base.nextId : Math.max(base.nextId, version.id + 1),
+        versions: nextVersions,
+      });
       setCurrent(version);
-      setStoredVersions(nextVersions);
-      setVersions(toListItems(nextVersions));
+      applyWorkspaceState(persisted);
       setStatus("Saved");
+      setSaveState("saved");
       return version;
     } catch {
       setStatus("Save failed");
+      setSaveState("error");
       return null;
     } finally {
       actionLockRef.current = false;
-      setIsWorking(false);
+      if (!options.quiet) setIsWorking(false);
     }
   }
 
@@ -278,7 +469,9 @@ export function ResumeEditor() {
 
   function deleteVersion(id: number, name: string) {
     if (actionLockRef.current) return;
-    const versions = readVersions();
+    if (hasUnsavedChanges && !saveVersion({ quiet: true })) return;
+    const base = workspaceRef.current;
+    const versions = base?.versions ?? [];
     if (versions.length <= 1) {
       setStatus("Keep at least one version");
       return;
@@ -290,11 +483,10 @@ export function ResumeEditor() {
     try {
       setStatus("Deleting");
       const nextVersions = versions.filter((version) => version.id !== id);
-      writeVersions(nextVersions);
-      setStoredVersions(nextVersions);
-      setVersions(toListItems(nextVersions));
+      const persisted = writeWorkspace({ ...(base ?? createWorkspaceState(nextVersions)), versions: nextVersions });
+      applyWorkspaceState(persisted);
       if (current?.id === id) {
-        loadVersion(nextVersions[0].id, nextVersions);
+        loadVersion(nextVersions[0].id, persisted.versions);
       }
       setStatus("Deleted");
     } catch {
@@ -306,21 +498,26 @@ export function ResumeEditor() {
   }
 
   async function downloadDocx() {
-    const saved = saveVersion();
-    const id = saved?.id ?? current?.id;
-    const version = readVersions().find((item) => item.id === id) ?? saved;
-    if (!version) return;
-    const docx = buildDocx(version.data);
+    if (!data) return;
+    saveVersion();
+    const docx = buildDocx(normalizeResumeData(data));
     downloadBlob(
       new Blob([docx], {
         type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       }),
-      `${safeName(version.name)}.docx`,
+      `${safeName(versionName)}.docx`,
     );
+    setStatus("DOCX exported — verify page count in Word");
+    setActiveMenu(null);
   }
 
   async function printPdf() {
     if (!data) return;
+    if (!analyzeResumeHealth(data).fitsOnePage) {
+      setStatus(`PDF blocked: shorten the resume to fit one page at ${PDF_MIN_FONT_SIZE}pt`);
+      setActiveMenu(null);
+      return;
+    }
     const saved = saveVersion();
     const version = saved ?? current;
     try {
@@ -330,8 +527,14 @@ export function ResumeEditor() {
         new Blob([pdf], { type: "application/pdf" }),
         `${safeName(version?.name ?? versionName)}.pdf`,
       );
-    } catch {
-      setStatus("PDF export failed");
+      setStatus("PDF exported");
+      setActiveMenu(null);
+    } catch (error) {
+      setStatus(
+        error instanceof PdfOverflowError
+          ? `PDF blocked: resume exceeds one page at ${PDF_MIN_FONT_SIZE}pt`
+          : "PDF export failed",
+      );
     }
   }
 
@@ -344,6 +547,7 @@ export function ResumeEditor() {
             profileName,
             targetRole,
             applicationCompany,
+            applicationBrief,
             name: versionName,
             data,
           },
@@ -354,6 +558,78 @@ export function ResumeEditor() {
       { type: "application/json" },
     );
     downloadBlob(blob, `${safeName(versionName)}.json`);
+    setStatus("Version JSON exported");
+    setActiveMenu(null);
+  }
+
+  function exportWorkspace() {
+    if (hasUnsavedChanges && !saveVersion({ quiet: true })) return;
+    const state = workspaceRef.current;
+    if (!state) return;
+    downloadBlob(
+      new Blob([serializeWorkspaceBackup(state)], { type: "application/json" }),
+      `resume-workspace-${new Date().toISOString().slice(0, 10)}.json`,
+    );
+    setStatus("Workspace backed up");
+    setActiveMenu(null);
+  }
+
+  function chooseWorkspaceRestore(mode: "merge" | "replace") {
+    restoreModeRef.current = mode;
+    workspaceImportRef.current?.click();
+    setActiveMenu(null);
+  }
+
+  async function importWorkspace(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file || !workspaceRef.current) return;
+    try {
+      if (hasUnsavedChanges && !saveVersion({ quiet: true })) return;
+      const parsed = parseWorkspaceBackup(await file.text());
+      if (!parsed.ok) throw new Error(parsed.error);
+      const mode = restoreModeRef.current;
+      const confirmed = mode !== "replace" || window.confirm("Replace every local resume version with this backup?");
+      if (!confirmed) return;
+      const restored = restoreWorkspaceBackup(workspaceRef.current, parsed.backup, {
+        mode,
+        confirmReplace: mode === "replace",
+      });
+      const persisted = writeWorkspace(restored);
+      applyWorkspaceState(persisted);
+      loadVersion(persisted.versions[0].id, persisted.versions);
+      setWorkspaceRecovery(null);
+      setInvalidVersionCount(0);
+      setStatus(mode === "replace" ? "Workspace replaced" : "Workspace merged");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Workspace restore failed");
+    } finally {
+      event.target.value = "";
+    }
+  }
+
+  function downloadRecoveryData() {
+    if (!workspaceRecovery) return;
+    downloadBlob(
+      new Blob([workspaceRecovery.raw], { type: "application/json" }),
+      `resume-recovery-${new Date().toISOString().slice(0, 10)}.json`,
+    );
+  }
+
+  function startFreshWorkspace() {
+    if (!workspaceRecovery) return;
+    const confirmed = window.confirm("Start a fresh workspace? The unreadable stored data will be left untouched for recovery.");
+    if (!confirmed) return;
+    try {
+      archiveWorkspaceRecovery(workspaceRecovery);
+      const state = writeWorkspace(createWorkspaceState(makeSeedVersions(), 5));
+      setInvalidVersionCount(0);
+      applyWorkspaceState(state);
+      loadVersion(state.versions[0].id, state.versions);
+      setStatus("Fresh workspace started; original data remains available for recovery");
+    } catch {
+      setStatus("Could not safely archive the damaged workspace");
+      setSaveState("error");
+    }
   }
 
   async function importJson(event: ChangeEvent<HTMLInputElement>) {
@@ -366,7 +642,9 @@ export function ResumeEditor() {
         setStatus("Import failed");
         return;
       }
-      importResume(imported);
+      setPendingImport(imported);
+      setPendingImportName(file.name);
+      setStatus("Import ready for review");
     } catch {
       setStatus("Import failed");
     } finally {
@@ -395,17 +673,32 @@ export function ResumeEditor() {
       imported.name ? `${imported.name} Import` : "Imported Version",
       imported.data,
       imported.applicationCompany || "",
+      imported.applicationBrief ?? emptyApplicationBrief(),
     );
+    setPendingImport(null);
+    setPendingImportName("");
     setIsImportPanelOpen(false);
   }
 
   function exportCsv() {
-    const saved = saveVersion();
-    const id = saved?.id ?? current?.id;
-    const version = readVersions().find((item) => item.id === id) ?? saved;
-    if (!version) return;
+    if (!data) return;
+    saveVersion();
+    const version: ResumeVersion = {
+      id: current?.id ?? 0,
+      profileId: current?.profileId ?? 0,
+      profileName,
+      targetRole,
+      applicationCompany,
+      applicationBrief,
+      name: versionName,
+      data: normalizeResumeData(data),
+      createdAt: current?.createdAt ?? timestamp(),
+      updatedAt: timestamp(),
+    };
     const csv = buildResumeCsv(version);
     downloadBlob(new Blob([csv], { type: "text/csv;charset=utf-8" }), `${safeName(version.name)}.csv`);
+    setStatus("CSV exported");
+    setActiveMenu(null);
   }
 
   const promptVersions = storedVersions.map((version) =>
@@ -415,22 +708,47 @@ export function ResumeEditor() {
           profileName,
           targetRole,
           applicationCompany,
+          applicationBrief,
           name: versionName,
           data: normalizeResumeData(data),
         }
       : version,
   );
+  const rawImportPreview = useMemo(() => {
+    if (!rawImportText.trim()) return null;
+    try {
+      return parseImportedJson(JSON.parse(rawImportText));
+    } catch {
+      return null;
+    }
+  }, [rawImportText]);
   if (!data) {
     return (
       <main className="empty-shell">
-        <div className="loading-panel">
-          <span className="loader" />
-          <p>{status}</p>
+        <div className={workspaceRecovery ? "loading-panel recovery-panel" : "loading-panel"}>
+          {workspaceRecovery ? (
+            <>
+              <span className="product-mark" aria-hidden="true"><Icon name="shield" /></span>
+              <h1>Your stored workspace needs recovery</h1>
+              <p>{workspaceRecovery.reason}</p>
+              <p>The unreadable data has not been overwritten.</p>
+              <div className="recovery-actions">
+                <button onClick={downloadRecoveryData}><Icon name="upload" /> Download original data</button>
+                <button className="danger-action" onClick={startFreshWorkspace}>Start a fresh workspace</button>
+              </div>
+            </>
+          ) : (
+            <>
+              <span className="loader" />
+              <p>{status}</p>
+            </>
+          )}
         </div>
       </main>
     );
   }
 
+  const health = analyzeResumeHealth(data);
   const summaryWords = countWords(data.summary);
   const experienceBulletCount = data.experience.reduce(
     (total, item) => total + item.bullets.filter((bullet) => bullet.trim()).length,
@@ -440,290 +758,277 @@ export function ResumeEditor() {
 
   return (
     <main className={isRailHidden ? "app-shell rail-collapsed" : "app-shell"}>
-      <header className="app-topbar no-print">
-        <div className="product-title">
-          <span className="product-mark" aria-hidden="true">
-            <Icon name="document" />
-          </span>
-          <div>
-            <h1>ATS Resume Tailoring Workspace</h1>
-            <p>Local-first <span>·</span> Structured JSON <span>·</span> AI-assisted <span>·</span> Export-ready</p>
-          </div>
-        </div>
-
-        <div className="command-bar">
-          <button className={hasUnsavedChanges ? "save-pill needs-save" : "save-pill"} onClick={saveVersion} disabled={isWorking}>
-            <Icon name="check" /> {hasUnsavedChanges ? "Save Changes" : "Saved Locally"}
-          </button>
-          <button onClick={printPdf} disabled={!canDownload || isWorking}>
-            <Icon name="pdf" /> Export PDF
-          </button>
-          <button onClick={downloadDocx} disabled={!canDownload || isWorking}>
-            <Icon name="docx" /> Export DOCX
-          </button>
-          <div className="import-menu">
+      <div className="app-content" inert={isPreviewExpanded || isImportPanelOpen ? true : undefined}>
+        <a className="skip-link" href="#resume-editor-main">Skip to resume content</a>
+        <header className="app-topbar no-print">
+          <div className="topbar-brand-group">
             <button
-              aria-expanded={isImportPanelOpen}
-              aria-haspopup="dialog"
-              onClick={() => setIsImportPanelOpen((open) => !open)}
-              disabled={isWorking}
+              className="mobile-menu-button"
+              onClick={() => setIsMobileRailOpen(true)}
+              aria-label="Open workflow and versions"
             >
-              <Icon name="upload" /> Import <Icon name="chevronDown" />
+              <Icon name="more" />
             </button>
-            {isImportPanelOpen && (
-              <div className="import-panel" role="dialog" aria-label="Import resume">
-                <div className="import-mode-tabs" role="tablist" aria-label="Import options">
-                  <button
-                    className={importMode === "file" ? "active" : ""}
-                    role="tab"
-                    aria-selected={importMode === "file"}
-                    onClick={() => setImportMode("file")}
-                  >
-                    Import file
+            <div className="product-title">
+              <span className="product-mark" aria-hidden="true"><Icon name="document" /></span>
+              <div>
+                <h1>Resume Workspace</h1>
+                <p>Private, local-first editing</p>
+              </div>
+            </div>
+          </div>
+
+          <div className="command-bar">
+            <span className={`save-state ${saveState}`} role="status" aria-live="polite">
+              <Icon name={saveState === "error" ? "shield" : "check"} /> {statusLabel}
+            </span>
+            <button onClick={openPreview} disabled={!canDownload}>
+              <Icon name="expand" /> Preview
+            </button>
+
+            <div className="command-menu">
+              <button
+                aria-expanded={activeMenu === "export"}
+                aria-haspopup="true"
+                onClick={() => setActiveMenu((menu) => menu === "export" ? null : "export")}
+              >
+                Export <Icon name="chevronDown" />
+              </button>
+              {activeMenu === "export" && (
+                <div className="menu-panel" role="group" aria-label="Export options">
+                  <button className="menu-item" onClick={printPdf} disabled={!health.fitsOnePage || isWorking}>
+                    <Icon name="pdf" /><span><strong>PDF</strong><small>{health.fitsOnePage ? `One page · ${health.fontSize.toFixed(1)}pt` : `Blocked · exceeds one page at ${PDF_MIN_FONT_SIZE}pt`}</small></span>
                   </button>
-                  <button
-                    className={importMode === "raw" ? "active" : ""}
-                    role="tab"
-                    aria-selected={importMode === "raw"}
-                    onClick={() => setImportMode("raw")}
-                  >
-                    Import raw JSON
+                  <button className="menu-item" onClick={downloadDocx} disabled={isWorking}>
+                    <Icon name="docx" /><span><strong>DOCX</strong><small>May exceed one page in Word</small></span>
+                  </button>
+                  <button className="menu-item" onClick={exportCsv} disabled={isWorking}>
+                    <Icon name="sheet" /><span><strong>CSV</strong><small>Structured version data</small></span>
+                  </button>
+                  <button className="menu-item" onClick={exportJson} disabled={isWorking}>
+                    <Icon name="code" /><span><strong>Version JSON</strong><small>Includes this version's Job Brief</small></span>
                   </button>
                 </div>
-
-                {importMode === "file" ? (
-                  <div className="import-panel-body">
-                    <button className="import-primary-action" onClick={() => importRef.current?.click()} disabled={isWorking}>
-                      <Icon name="upload" /> Import file
-                    </button>
-                    <p>Supports JSON backups and compatible CSV exports.</p>
-                  </div>
-                ) : (
-                  <div className="import-panel-body">
-                    <label>
-                      Raw JSON
-                      <textarea
-                        name="resume-import-raw-json"
-                        value={rawImportText}
-                        onChange={(event) => setRawImportText(event.target.value)}
-                        placeholder="Paste import-ready JSON here"
-                        rows={9}
-                      />
-                    </label>
-                    <div className="import-actions">
-                      <button onClick={importRawJson} disabled={isWorking || rawImportText.trim().length === 0}>
-                        <Icon name="code" /> Import raw JSON
-                      </button>
-                      <button onClick={() => setIsImportPanelOpen(false)}>Cancel</button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-          <button onClick={() => createBlank("General", "General", "Sample Resume", cloneStarterResume("General"))} disabled={isWorking}>
-            <Icon name="folder" /> Load Sample
-          </button>
-          <input ref={importRef} hidden type="file" name="resume-import" accept="application/json,text/csv,.json,.csv" onChange={importJson} />
-        </div>
-      </header>
-
-      <div className="app-body">
-        <aside className={isRailHidden ? "version-rail collapsed no-print" : "version-rail no-print"} aria-label="Resume workflow">
-          <div className="rail-scroll">
-            <div className="rail-toolbar">
-              <span>Sidebar</span>
-              <button onClick={() => setIsRailHidden(true)} title="Collapse sidebar" aria-label="Collapse sidebar">
-                <Icon name="chevronLeft" /> Collapse
-              </button>
+              )}
             </div>
 
-            <RailGroup title="Workflow">
-              <RailButton active={activeTab === "content"} icon="document" label="Resume Content" onClick={() => setActiveTab("content")} />
-              <RailButton active={activeTab === "aiPrompt"} icon="spark" label="AI Prompt & JD" onClick={() => setActiveTab("aiPrompt")} />
-              <RailButton active={activeTab === "notes"} icon="clipboard" label="Raw Notes" onClick={() => setActiveTab("notes")} />
-            </RailGroup>
+            <div className="command-menu">
+              <button
+                ref={importOpenRef}
+                aria-expanded={activeMenu === "more"}
+                aria-haspopup="true"
+                onClick={() => setActiveMenu((menu) => menu === "more" ? null : "more")}
+                aria-label="More workspace actions"
+              >
+                More <Icon name="chevronDown" />
+              </button>
+              {activeMenu === "more" && (
+                <div className="menu-panel menu-panel-right" role="group" aria-label="Workspace actions">
+                  <button className="menu-item" onClick={() => { setActiveMenu(null); setIsImportPanelOpen(true); }}>
+                    <Icon name="upload" /><span><strong>Import resume</strong><small>JSON, CSV, or pasted AI JSON</small></span>
+                  </button>
+                  <button className="menu-item" onClick={exportWorkspace}>
+                    <Icon name="shield" /><span><strong>Backup workspace</strong><small>All versions and Job Briefs</small></span>
+                  </button>
+                  <button className="menu-item" onClick={() => chooseWorkspaceRestore("merge")}>
+                    <Icon name="plus" /><span><strong>Restore and merge</strong><small>Creates new IDs without overwriting</small></span>
+                  </button>
+                  <button className="menu-item" onClick={() => chooseWorkspaceRestore("replace")}>
+                    <Icon name="arrows" /><span><strong>Replace from backup</strong><small>Requires confirmation</small></span>
+                  </button>
+                  <button className="menu-item" onClick={() => { setActiveMenu(null); createBlank("General", "General", "Sample Resume", cloneStarterResume("General")); }} disabled={isWorking}>
+                    <Icon name="folder" /><span><strong>Load sample</strong><small>Creates a new local version</small></span>
+                  </button>
+                  <button className="menu-item danger-action" onClick={() => { setActiveMenu(null); deleteCurrent(); }} disabled={!current || versions.length <= 1 || isWorking}>
+                    <Icon name="trash" /><span><strong>Delete current version</strong><small>Keeps at least one version</small></span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </header>
 
-            <RailGroup
-              title="Versions"
-              action={
-                <button className="rail-add-button" onClick={addVersion} disabled={isWorking}>
-                  <Icon name="plus" /> New Version
+        <div className="app-body">
+          {isMobileRailOpen && <button className="sidebar-backdrop" aria-label="Close workflow and versions" onClick={() => setIsMobileRailOpen(false)} />}
+          <aside className={`${isRailHidden ? "version-rail collapsed" : "version-rail"}${isMobileRailOpen ? " mobile-open" : ""} no-print`} aria-label="Resume workflow">
+            <div className="rail-scroll">
+              <div className="rail-toolbar">
+                <span>Workspace</span>
+                <button onClick={() => { setIsRailHidden(true); setIsMobileRailOpen(false); }} title="Close sidebar" aria-label="Close sidebar">
+                  <Icon name="chevronLeft" /> Close
                 </button>
-              }
-            >
-              <div className="version-list">
-                {versions.map((item, index) => (
-                  <article
-                    className={current?.id === item.id ? "version-row active" : "version-row"}
-                    key={item.id}
-                  >
-                    <button className="version-main" disabled={isWorking} onClick={() => loadVersion(item.id)}>
-                      <span className={`version-color color-${index % 4}`} />
-                      <span className="version-file">
-                        <Icon name="document" />
-                      </span>
-                      <span className="version-copy">
-                        <strong>{item.name}</strong>
-                        <span>{item.targetRole || "Target role"}</span>
-                      </span>
-                      <span className={current?.id === item.id ? "version-state active" : "version-state"}>
-                        {current?.id === item.id ? "Editing" : "Saved"}
-                      </span>
-                    </button>
-                    <button
-                      className="version-delete"
-                      disabled={isWorking || versions.length <= 1}
-                      onClick={() => deleteVersion(item.id, item.name)}
-                      title={`Delete ${item.name}`}
-                      aria-label={`Delete ${item.name}`}
-                    >
-                      <Icon name="trash" />
-                    </button>
-                  </article>
-                ))}
               </div>
-            </RailGroup>
 
-            <div className="privacy-card">
-              <Icon name="cloud" />
-              <p>All data is stored locally in your browser.</p>
-              <span>No data leaves your device.</span>
+              <RailGroup title="Workflow">
+                <RailButton active={activeTab === "content"} icon="document" label="Resume Content" onClick={() => { setActiveTab("content"); setIsMobileRailOpen(false); }} />
+                <RailButton active={activeTab === "aiPrompt"} icon="spark" label="AI Prompt & Job Brief" onClick={() => { setActiveTab("aiPrompt"); setIsMobileRailOpen(false); }} />
+                <RailButton active={activeTab === "notes"} icon="clipboard" label="Raw Notes" onClick={() => { setActiveTab("notes"); setIsMobileRailOpen(false); }} />
+              </RailGroup>
+
+              <RailGroup
+                title={`Versions · ${workspaceState?.versions.length ?? versions.length}`}
+                action={<button className="rail-add-button" onClick={addVersion} disabled={isWorking}><Icon name="plus" /> New</button>}
+              >
+                <div className="version-list">
+                  {versions.map((item, index) => (
+                    <article className={current?.id === item.id ? "version-row active" : "version-row"} key={item.id}>
+                      <button className="version-main" disabled={isWorking} onClick={() => switchVersion(item.id)} aria-current={current?.id === item.id ? "page" : undefined}>
+                        <span className={`version-color color-${index % 4}`} />
+                        <span className="version-file"><Icon name="document" /></span>
+                        <span className="version-copy"><strong>{item.name}</strong><span>{item.targetRole || "Target role"}</span></span>
+                        <span className={current?.id === item.id ? "version-state active" : "version-state"}>{current?.id === item.id ? "Editing" : "Saved"}</span>
+                      </button>
+                      <button className="version-delete" disabled={isWorking || versions.length <= 1} onClick={() => deleteVersion(item.id, item.name)} title={`Delete ${item.name}`} aria-label={`Delete ${item.name}`}><Icon name="trash" /></button>
+                    </article>
+                  ))}
+                </div>
+              </RailGroup>
+
+              {invalidVersionCount > 0 && (
+                <div className="recovery-notice" role="status">
+                  <strong>{invalidVersionCount} damaged version{invalidVersionCount === 1 ? "" : "s"} isolated</strong>
+                  <p>Healthy versions remain available.</p>
+                  {workspaceRecovery && <button onClick={downloadRecoveryData}>Download original data</button>}
+                </div>
+              )}
+              {workspaceRecovery && invalidVersionCount === 0 && (
+                <div className="recovery-notice" role="status">
+                  <strong>Recovery copy preserved</strong>
+                  <p>Your original unreadable workspace remains available.</p>
+                  <button onClick={downloadRecoveryData}>Download original data</button>
+                </div>
+              )}
+
+              <div className="privacy-card"><Icon name="cloud" /><p>Stored only in this browser.</p><span>No account or upload required.</span></div>
             </div>
-          </div>
-        </aside>
+          </aside>
 
-        <section className="workspace no-print">
-          {isRailHidden && (
-            <div className="sidebar-restore-bar">
-              <button onClick={() => setIsRailHidden(false)} title="Expand sidebar" aria-label="Expand sidebar">
-                <Icon name="chevronRight" /> Show sidebar
-              </button>
-            </div>
-          )}
+          <section className="workspace no-print" id="resume-editor-main" tabIndex={-1}>
+            {isRailHidden && <div className="sidebar-restore-bar"><button onClick={() => setIsRailHidden(false)} aria-label="Show sidebar"><Icon name="chevronRight" /> Show sidebar</button></div>}
 
-          <div className="editor-grid">
-            <section className="editor-pane">
-              <div className="content-shell">
-                <div className="content-header">
-                  <div>
-                    <h2>
-                      {activeTab === "aiPrompt"
-                        ? "AI Prompt Workflow"
-                        : activeTab === "notes"
-                          ? "Raw Notes & Import Review"
-                          : `Resume Content (${versionName || "Untitled Resume"})`}
-                    </h2>
-                    <p>{targetRole || "Target role"} {applicationCompany ? `· ${applicationCompany}` : ""}</p>
+            <div className={activeTab === "content" ? "editor-grid" : "editor-grid content-only"}>
+              <section className="editor-pane">
+                <div className="content-shell">
+                  <div className="content-header">
+                    <div>
+                      <span className="eyebrow">{activeTab === "content" ? "Resume editor" : activeTab === "notes" ? "Source material" : "Application workspace"}</span>
+                      <h2>{activeTab === "aiPrompt" ? "AI Prompt & Job Brief" : activeTab === "notes" ? "Raw Notes" : versionName || "Untitled Resume"}</h2>
+                      <p>{targetRole || "Target role"}{applicationCompany ? ` · ${applicationCompany}` : ""}</p>
+                    </div>
+                    <button className="secondary-action" onClick={() => createBlank(profileName, targetRole, `${versionName} Copy`, data, applicationCompany, applicationBrief)} disabled={isWorking}><Icon name="copy" /> Duplicate</button>
                   </div>
-                  <span className={hasUnsavedChanges ? "local-save-status unsaved" : "local-save-status"} role="status" aria-live="polite">
-                    <Icon name="check" /> {statusLabel}
-                  </span>
+
+                  <div className="identity-fields">
+                    <label>Profile<input name="profile-name" autoComplete="off" value={profileName} onChange={(event) => setProfileName(event.target.value)} /></label>
+                    <label>Target role<input name="target-role" autoComplete="organization-title" value={targetRole} onChange={(event) => setTargetRole(event.target.value)} /></label>
+                    <label>Application company<input name="application-company" autoComplete="organization" value={applicationCompany} onChange={(event) => setApplicationCompany(event.target.value)} /></label>
+                    <label>Version<input name="version-name" autoComplete="off" value={versionName} onChange={(event) => setVersionName(event.target.value)} /></label>
+                  </div>
+
+                  {activeTab === "content" && (
+                    <>
+                      <nav className="section-jump" aria-label="Resume sections">
+                        {RESUME_SECTION_LINKS.map((section) => <a href={`#${section.id}`} key={section.id}>{section.label}</a>)}
+                      </nav>
+                      <div className="health-inline"><DocumentHealth health={health} compact /></div>
+                    </>
+                  )}
+
+                  {activeTab === "content" ? (
+                    <ContentEditor data={data} setData={setData} health={health} summaryWords={summaryWords} experienceBulletCount={experienceBulletCount} projectCount={projectCount} />
+                  ) : activeTab === "notes" ? (
+                    <RawNotesEditor data={data} setData={setData} />
+                  ) : (
+                    <AiPromptPanel
+                      versions={promptVersions}
+                      selectedVersionId={aiVersionId ?? current?.id ?? versions[0]?.id ?? null}
+                      onSelectVersion={(id) => { setAiVersionId(id); switchVersion(id); }}
+                      onUpdateBrief={setApplicationBrief}
+                      onUpdateTargetRole={setTargetRole}
+                      onUpdateCompany={setApplicationCompany}
+                      onCopied={() => setStatus("Prompt copied")}
+                      onCopyFailed={() => setStatus("Clipboard unavailable — select the prompt and copy manually")}
+                    />
+                  )}
                 </div>
-
-                <div className="identity-fields">
-                  <label>
-                    Profile
-                    <input name="profile-name" autoComplete="off" value={profileName} onChange={(event) => setProfileName(event.target.value)} />
-                  </label>
-                  <label>
-                    Target role
-                    <input name="target-role" autoComplete="organization-title" value={targetRole} onChange={(event) => setTargetRole(event.target.value)} />
-                  </label>
-                  <label>
-                    Application company
-                    <input name="application-company" autoComplete="organization" value={applicationCompany} onChange={(event) => setApplicationCompany(event.target.value)} />
-                  </label>
-                  <label>
-                    Version
-                    <input name="version-name" autoComplete="off" value={versionName} onChange={(event) => setVersionName(event.target.value)} />
-                  </label>
-                </div>
-
-                <div className="toolbar-actions">
-                  <button onClick={() => createBlank(profileName, targetRole, `${versionName} Copy`, data, applicationCompany)} disabled={isWorking}>
-                    <Icon name="copy" /> Copy
-                  </button>
-                  <button onClick={deleteCurrent} disabled={!current || isWorking}>
-                    <Icon name="trash" /> Delete
-                  </button>
-                  <button onClick={exportCsv} disabled={!canDownload || isWorking}>
-                    <Icon name="sheet" /> CSV
-                  </button>
-                  <button onClick={exportJson} disabled={isWorking}>
-                    <Icon name="code" /> JSON
-                  </button>
-                </div>
-
-                {activeTab === "content" && (
-                  <nav className="section-jump" aria-label="Resume sections">
-                    {RESUME_SECTION_LINKS.map((section) => (
-                      <a href={`#${section.id}`} key={section.id}>
-                        {section.label}
-                      </a>
-                    ))}
-                  </nav>
-                )}
-
-                {activeTab === "content" ? (
-                  <ContentEditor data={data} setData={setData} summaryWords={summaryWords} experienceBulletCount={experienceBulletCount} projectCount={projectCount} />
-                ) : activeTab === "notes" ? (
-                  <RawNotesEditor data={data} setData={setData} />
-                ) : (
-                  <AiPromptPanel
-                    versions={promptVersions}
-                    selectedVersionId={aiVersionId ?? current?.id ?? versions[0]?.id ?? null}
-                    onSelectVersion={setAiVersionId}
-                    fallbackRole={targetRole}
-                    fallbackCompany={applicationCompany}
-                    onCopied={() => setStatus("Prompt copied")}
-                  />
-                )}
-              </div>
-            </section>
-
-            <aside className="preview-column" aria-label="Resume preview and export status">
-              <section className="preview-pane">
-                <div className="preview-head">
-                  <h2>Live Resume Preview (A4)</h2>
-                  <button
-                    className="icon-button"
-                    onClick={() => setIsPreviewExpanded(true)}
-                    title="Expand preview"
-                    aria-label="Expand preview"
-                  >
-                    <Icon name="expand" />
-                  </button>
-                </div>
-                <ResumePreview data={data} />
               </section>
 
-              <InfoCard title="Document Status" icon="shield">
-                <HealthRow label="Save state" value={hasUnsavedChanges ? "Needs save" : "Saved"} />
-                <HealthRow label="PDF export" value="Ready" />
-                <HealthRow label="DOCX export" value="Ready" />
-              </InfoCard>
-            </aside>
-          </div>
-        </section>
+              {activeTab === "content" && (
+                <aside className="preview-column content-preview" aria-label="Layout overview and document health">
+                  <section className="preview-pane">
+                    <div className="preview-head"><div><span className="eyebrow">Layout overview</span><h2>A4 · one page</h2></div><button className="icon-button" onClick={openPreview} aria-label="Expand preview"><Icon name="expand" /></button></div>
+                    <ResumePreview data={data} />
+                    {!health.fitsOnePage && <p className="preview-overflow">Overflow at {PDF_MIN_FONT_SIZE}pt — shorten the highlighted dense sections.</p>}
+                  </section>
+                  <DocumentHealth health={health} />
+                </aside>
+              )}
+            </div>
+          </section>
+        </div>
       </div>
+
+      <input ref={importRef} hidden type="file" name="resume-import" accept="application/json,text/csv,.json,.csv" onChange={importJson} />
+      <input ref={workspaceImportRef} hidden type="file" name="workspace-import" accept="application/json,.json" onChange={importWorkspace} />
 
       <section className="print-surface">
         <ResumePreview data={data} />
       </section>
 
       {isPreviewExpanded && (
-        <section className="preview-modal no-print" role="dialog" aria-modal="true" aria-label="Expanded resume preview" tabIndex={-1}>
-          <div className="preview-modal-head">
-            <h2>Live Resume Preview (A4)</h2>
-            <button ref={previewCloseRef} onClick={() => setIsPreviewExpanded(false)}>
-              Close
-            </button>
-          </div>
-          <div className="preview-modal-body">
-            <ResumePreview data={data} />
-          </div>
-        </section>
+        <div className="modal-backdrop no-print" onMouseDown={(event) => { if (event.target === event.currentTarget) setIsPreviewExpanded(false); }}>
+          <section ref={previewDialogRef} className="modal-panel preview-modal" role="dialog" aria-modal="true" aria-labelledby="preview-dialog-title" tabIndex={-1}>
+            <div className="preview-modal-head">
+              <div><span className="eyebrow">Export layout</span><h2 id="preview-dialog-title">A4 resume preview</h2></div>
+              <div className="preview-controls">
+                <label>Zoom<select value={previewZoom} onChange={(event) => setPreviewZoom(event.target.value as typeof previewZoom)}><option value="fit">Fit</option><option value="100">100%</option><option value="125">125%</option></select></label>
+                <button ref={previewCloseRef} onClick={() => setIsPreviewExpanded(false)}>Close</button>
+              </div>
+            </div>
+            {!health.fitsOnePage && <div className="preview-overflow" role="alert">PDF export is blocked because this content exceeds one page at the minimum {PDF_MIN_FONT_SIZE}pt size.</div>}
+            <div className={`preview-modal-body zoom-${previewZoom}`}><ResumePreview data={data} /></div>
+          </section>
+        </div>
+      )}
+
+      {isImportPanelOpen && (
+        <div className="modal-backdrop no-print" onMouseDown={(event) => { if (event.target === event.currentTarget) setIsImportPanelOpen(false); }}>
+          <section ref={importDialogRef} className="modal-panel import-panel" role="dialog" aria-modal="true" aria-labelledby="import-dialog-title" tabIndex={-1}>
+            <div className="preview-modal-head">
+              <div><span className="eyebrow">Create a new version</span><h2 id="import-dialog-title">Import resume data</h2></div>
+              <button onClick={() => setIsImportPanelOpen(false)}>Close</button>
+            </div>
+            <div
+              className="import-mode-tabs"
+              role="tablist"
+              aria-label="Import options"
+              onKeyDown={(event) => {
+                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                event.preventDefault();
+                const nextMode = importMode === "file" ? "raw" : "file";
+                setImportMode(nextMode);
+                window.requestAnimationFrame(() => document.getElementById(`import-${nextMode}-tab`)?.focus());
+              }}
+            >
+              <button id="import-file-tab" className={importMode === "file" ? "active" : ""} role="tab" aria-controls="import-file-panel" aria-selected={importMode === "file"} tabIndex={importMode === "file" ? 0 : -1} onClick={() => setImportMode("file")}>Import file</button>
+              <button id="import-raw-tab" className={importMode === "raw" ? "active" : ""} role="tab" aria-controls="import-raw-panel" aria-selected={importMode === "raw"} tabIndex={importMode === "raw" ? 0 : -1} onClick={() => setImportMode("raw")}>Paste AI JSON</button>
+            </div>
+            {importMode === "file" ? (
+              <div className="import-panel-body" id="import-file-panel" role="tabpanel" aria-labelledby="import-file-tab">
+                <button className="import-primary-action" onClick={() => importRef.current?.click()} disabled={isWorking}><Icon name="upload" /> Choose JSON or CSV</button>
+                <p>Nothing is changed until you review and confirm the new version.</p>
+                {pendingImport && <ImportPreview imported={pendingImport} sourceLabel={pendingImportName} />}
+                <div className="import-actions"><button onClick={() => pendingImport && importResume(pendingImport)} disabled={!pendingImport || isWorking}>Import as new version</button><button onClick={() => setIsImportPanelOpen(false)}>Cancel</button></div>
+              </div>
+            ) : (
+              <div className="import-panel-body" id="import-raw-panel" role="tabpanel" aria-labelledby="import-raw-tab">
+                <label>Import-ready JSON<textarea name="resume-import-raw-json" value={rawImportText} onChange={(event) => setRawImportText(event.target.value)} placeholder="Paste the JSON returned by your AI workflow…" rows={10} /></label>
+                {rawImportText.trim() && (rawImportPreview ? <ImportPreview imported={rawImportPreview} sourceLabel="Pasted JSON" /> : <p className="import-error" role="alert">This JSON is not yet in a supported resume format.</p>)}
+                <div className="import-actions"><button onClick={importRawJson} disabled={isWorking || !rawImportPreview}><Icon name="code" /> Import as new version</button><button onClick={() => setIsImportPanelOpen(false)}>Cancel</button></div>
+              </div>
+            )}
+          </section>
+        </div>
       )}
     </main>
   );
@@ -732,12 +1037,14 @@ export function ResumeEditor() {
 function ContentEditor({
   data,
   setData,
+  health,
   summaryWords,
   experienceBulletCount,
   projectCount,
 }: {
   data: ResumeData;
   setData: (value: ResumeData) => void;
+  health: ResumeHealth;
   summaryWords: number;
   experienceBulletCount: number;
   projectCount: number;
@@ -750,7 +1057,9 @@ function ContentEditor({
             <Icon name="user" />
             <h2>Header</h2>
           </div>
-          <span className="section-badge ready">Ready</span>
+          <span className={health.issues.some((issue) => issue.section === "header") ? "section-badge warning" : "section-badge ready"}>
+            {health.issues.some((issue) => issue.section === "header") ? "Needs details" : "Complete"}
+          </span>
         </div>
         <div className="field-grid">
           {(["fullName", "headline", "location", "email", "phone", "links"] as const).map((field) => (
@@ -777,15 +1086,18 @@ function ContentEditor({
             <Icon name="education" />
             <h2>Summary</h2>
           </div>
-          <span className="section-badge ready">Ready</span>
+          <span className={summaryWords > 0 ? "section-badge ready" : "section-badge warning"}>
+            {summaryWords > 0 ? `${summaryWords} words` : "Add summary"}
+          </span>
         </div>
         <textarea
+          aria-label="Professional summary"
           name="resume-summary"
           rows={5}
           value={data.summary}
           onChange={(event) => setData({ ...data, summary: event.target.value })}
         />
-        <p className="section-meter">{summaryWords} words</p>
+        <p className="section-meter">Keep this concise, specific, and supported by the experience below.</p>
       </section>
 
       <ResumeItemsEditor
@@ -830,48 +1142,52 @@ function AiPromptPanel({
   versions,
   selectedVersionId,
   onSelectVersion,
-  fallbackRole,
-  fallbackCompany,
+  onUpdateBrief,
+  onUpdateTargetRole,
+  onUpdateCompany,
   onCopied,
+  onCopyFailed,
 }: {
   versions: ResumeVersion[];
   selectedVersionId: number | null;
   onSelectVersion: (id: number) => void;
-  fallbackRole: string;
-  fallbackCompany: string;
+  onUpdateBrief: (brief: ApplicationBrief) => void;
+  onUpdateTargetRole: (role: string) => void;
+  onUpdateCompany: (company: string) => void;
   onCopied: () => void;
+  onCopyFailed: () => void;
 }) {
   const selectedVersion = versions.find((version) => version.id === selectedVersionId) ?? versions[0] ?? null;
-  const [promptRole, setPromptRole] = useState(fallbackRole);
-  const [promptCompany, setPromptCompany] = useState(fallbackCompany);
-  const [jobDescription, setJobDescription] = useState("");
-  const [performanceReview, setPerformanceReview] = useState("");
-
-  useEffect(() => {
-    setPromptRole(selectedVersion?.targetRole || fallbackRole);
-    setPromptCompany(selectedVersion?.applicationCompany || fallbackCompany);
-  }, [
-    fallbackCompany,
-    fallbackRole,
-    selectedVersion?.applicationCompany,
-    selectedVersion?.id,
-    selectedVersion?.targetRole,
-  ]);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
+  const brief = selectedVersion?.applicationBrief ?? emptyApplicationBrief();
+  const coverage = selectedVersion
+    ? analyzeJobKeywordCoverage(brief.jobDescription, selectedVersion.data)
+    : { matched: [], missing: [] };
 
   const prompt = selectedVersion
     ? buildAiPrompt({
         version: selectedVersion,
-        targetRole: promptRole,
-        applicationCompany: promptCompany,
-        jobDescription,
-        performanceReview,
+        targetRole: selectedVersion.targetRole,
+        applicationCompany: selectedVersion.applicationCompany ?? "",
+        jobDescription: brief.jobDescription,
+        performanceReview: brief.performanceEvidence,
       })
     : "";
 
+  useEffect(() => {
+    setCopyStatus("idle");
+  }, [brief.jobDescription, brief.performanceEvidence, selectedVersion?.id, selectedVersion?.targetRole]);
+
   async function copyPrompt() {
     if (!prompt) return;
-    await navigator.clipboard.writeText(prompt);
-    onCopied();
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setCopyStatus("copied");
+      onCopied();
+    } catch {
+      setCopyStatus("failed");
+      onCopyFailed();
+    }
   }
 
   return (
@@ -879,11 +1195,12 @@ function AiPromptPanel({
       <div className="section-head">
         <h2>AI Prompt</h2>
         <button onClick={copyPrompt} disabled={!prompt}>
-          Copy Prompt
+          {copyStatus === "copied" ? "Copied" : "Copy Prompt"}
         </button>
       </div>
+      {copyStatus === "failed" && <p className="copy-status error" role="alert">Clipboard access failed. Select the generated prompt below and copy it manually.</p>}
 
-      <div className="prompt-workflow-card">
+      <div className="prompt-workflow-card" aria-label="Prompt workflow">
         <h3>
           <Icon name="spark" />
           AI Prompt Workflow
@@ -917,11 +1234,22 @@ function AiPromptPanel({
         </label>
         <label>
           Target role
-          <input name="prompt-target-role" autoComplete="organization-title" value={promptRole} onChange={(event) => setPromptRole(event.target.value)} />
+          <input name="prompt-target-role" autoComplete="organization-title" value={selectedVersion?.targetRole ?? ""} onChange={(event) => onUpdateTargetRole(event.target.value)} />
         </label>
         <label>
           Application company
-          <input name="prompt-company" autoComplete="organization" value={promptCompany} onChange={(event) => setPromptCompany(event.target.value)} />
+          <input name="prompt-company" autoComplete="organization" value={selectedVersion?.applicationCompany ?? ""} onChange={(event) => onUpdateCompany(event.target.value)} />
+        </label>
+        <label>
+          Job posting URL <span className="optional-label">Optional</span>
+          <input
+            name="job-source-url"
+            type="url"
+            autoComplete="url"
+            value={brief.sourceUrl}
+            onChange={(event) => onUpdateBrief({ ...brief, sourceUrl: event.target.value })}
+            placeholder="https://company.example/jobs/…"
+          />
         </label>
       </div>
 
@@ -929,21 +1257,39 @@ function AiPromptPanel({
         Job description
         <textarea
           name="job-description"
-          rows={8}
-          value={jobDescription}
-          onChange={(event) => setJobDescription(event.target.value)}
-          placeholder="Paste the job description here before copying the prompt."
+          rows={11}
+          value={brief.jobDescription}
+          onChange={(event) => onUpdateBrief({ ...brief, jobDescription: event.target.value })}
+          placeholder="Paste the job description. It stays with this version and never leaves your browser…"
         />
       </label>
 
+      <section className="keyword-card" aria-labelledby="keyword-coverage-title">
+        <div className="keyword-card-head">
+          <div><span className="eyebrow">Local analysis</span><h3 id="keyword-coverage-title">Keyword coverage hints</h3></div>
+          <span>{coverage.matched.length + coverage.missing.length} candidates</span>
+        </div>
+        {!brief.jobDescription.trim() ? (
+          <p>Paste a job description to compare its recurring, meaningful terms with the visible resume text.</p>
+        ) : coverage.matched.length + coverage.missing.length === 0 ? (
+          <p>No useful recurring terms were found yet. Add more of the job description for a stronger comparison.</p>
+        ) : (
+          <div className="keyword-columns">
+            <div><h4>Covered</h4><div className="keyword-list">{coverage.matched.length ? coverage.matched.map((keyword) => <span className="keyword-chip matched" key={keyword}>{keyword}</span>) : <span className="keyword-empty">No matches yet</span>}</div></div>
+            <div><h4>Missing candidates</h4><div className="keyword-list">{coverage.missing.length ? coverage.missing.map((keyword) => <span className="keyword-chip missing" key={keyword}>{keyword}</span>) : <span className="keyword-empty">All candidates covered</span>}</div></div>
+          </div>
+        )}
+        <p className="keyword-disclaimer">This is a local text comparison, not an official ATS score. Nothing is rewritten or uploaded.</p>
+      </section>
+
       <label>
-        Historical performance review
+        Historical performance evidence
         <textarea
           name="performance-review"
           rows={7}
-          value={performanceReview}
-          onChange={(event) => setPerformanceReview(event.target.value)}
-          placeholder="Paste past performance reviews, manager feedback, KPI notes, wins, or promotion evidence here."
+          value={brief.performanceEvidence}
+          onChange={(event) => onUpdateBrief({ ...brief, performanceEvidence: event.target.value })}
+          placeholder="Paste past performance reviews, manager feedback, KPI notes, wins, or promotion evidence here…"
         />
       </label>
 
@@ -999,14 +1345,22 @@ function ResumeItemsEditor({
           const secondaryLabel = [item.role, item.location].filter(Boolean).join(" · ") || "Add role, location, impact, and bullets";
 
           return (
-            <details className="edit-item" key={item.id} open>
-              <summary className="edit-item-summary">
-                <span>
-                  <strong>{primaryLabel}</strong>
-                  <span>{secondaryLabel}</span>
-                </span>
-                <span className="item-summary-meta">{notesOnly ? "Notes" : `${bulletCount} bullets`}</span>
-              </summary>
+            <CollapsibleEditorItem
+              key={item.id}
+              defaultExpanded={index === 0 || !hasResumeItemContent(item)}
+              summary={
+                <>
+                  <span>
+                    <strong>{primaryLabel}</strong>
+                    <span>{secondaryLabel}</span>
+                  </span>
+                  <span className="item-summary-meta">
+                    {notesOnly ? "Notes" : `${bulletCount} bullets`}
+                    <span className="item-disclosure"><Icon name="chevronRight" /></span>
+                  </span>
+                </>
+              }
+            >
             {!notesOnly && (
               <>
                 <div className="field-grid item-title-grid">
@@ -1055,19 +1409,31 @@ function ResumeItemsEditor({
             {!notesOnly && (
               <div className="bullet-list">
                 {item.bullets.map((bullet, bulletIndex) => (
-                  <label key={`${item.id}-${bulletIndex}`}>
-                    Bullet {bulletIndex + 1}
-                    <input
-                      name={`${sectionKeyFromTitle(title)}-${index}-bullet-${bulletIndex + 1}`}
-                      autoComplete="off"
-                      value={bullet}
-                      onChange={(event) => {
-                        const bullets = [...item.bullets];
-                        bullets[bulletIndex] = event.target.value;
-                        update(index, { bullets });
-                      }}
-                    />
-                  </label>
+                  <div className="bullet-editor-row" key={`${item.id}-${bulletIndex}`}>
+                    <label>
+                      Bullet {bulletIndex + 1}
+                      <textarea
+                        name={`${sectionKeyFromTitle(title)}-${index}-bullet-${bulletIndex + 1}`}
+                        autoComplete="off"
+                        rows={2}
+                        value={bullet}
+                        onChange={(event) => {
+                          const bullets = [...item.bullets];
+                          bullets[bulletIndex] = event.target.value;
+                          update(index, { bullets });
+                        }}
+                      />
+                    </label>
+                    <button
+                      className="bullet-remove"
+                      type="button"
+                      onClick={() => update(index, { bullets: item.bullets.filter((_, itemIndex) => itemIndex !== bulletIndex) })}
+                      aria-label={`Remove bullet ${bulletIndex + 1}`}
+                      title={`Remove bullet ${bulletIndex + 1}`}
+                    >
+                      <Icon name="trash" />
+                    </button>
+                  </div>
                 ))}
                 <button onClick={() => update(index, { bullets: [...item.bullets, ""] })}>
                   <Icon name="plus" /> Bullet
@@ -1084,11 +1450,29 @@ function ResumeItemsEditor({
               </button>
               <button onClick={() => onChange(items.filter((_, itemIndex) => itemIndex !== index))}>Remove</button>
             </div>
-            </details>
+            </CollapsibleEditorItem>
           );
         })}
       </div>
     </section>
+  );
+}
+
+function CollapsibleEditorItem({
+  defaultExpanded,
+  summary,
+  children,
+}: {
+  defaultExpanded: boolean;
+  summary: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  return (
+    <details className="edit-item" open={expanded} onToggle={(event) => setExpanded(event.currentTarget.open)}>
+      <summary className="edit-item-summary">{summary}</summary>
+      {children}
+    </details>
   );
 }
 
@@ -1111,7 +1495,9 @@ function EducationEditor({
           <h2>Education</h2>
         </div>
         <div className="section-actions">
-          <span className="section-badge ready">Ready</span>
+          <span className={items.length > 0 ? "section-badge ready" : "section-badge warning"}>
+            {items.length > 0 ? `${items.length} item${items.length === 1 ? "" : "s"}` : "Add education"}
+          </span>
           <button onClick={() => onChange([...items, blankEducation()])}>
             <Icon name="plus" /> Add
           </button>
@@ -1120,14 +1506,22 @@ function EducationEditor({
 
       <div className="item-list">
         {items.map((item, index) => (
-          <details className="edit-item" key={item.id} open>
-            <summary className="edit-item-summary">
+          <CollapsibleEditorItem
+            key={item.id}
+            defaultExpanded={index === 0 || !item.school}
+            summary={
+              <>
               <span>
                 <strong>{item.school || `Education ${index + 1}`}</strong>
                 <span>{[item.degree, item.location].filter(Boolean).join(" · ") || "Add school, degree, location, and details"}</span>
               </span>
-              <span className="item-summary-meta">{item.end || item.start || "Dates"}</span>
-            </summary>
+              <span className="item-summary-meta">
+                {item.end || item.start || "Dates"}
+                <span className="item-disclosure"><Icon name="chevronRight" /></span>
+              </span>
+              </>
+            }
+          >
             <div className="field-grid item-title-grid">
               <label>
                 School
@@ -1168,7 +1562,7 @@ function EducationEditor({
               </button>
               <button onClick={() => onChange(items.filter((_, itemIndex) => itemIndex !== index))}>Remove</button>
             </div>
-          </details>
+          </CollapsibleEditorItem>
         ))}
       </div>
     </section>
@@ -1189,37 +1583,126 @@ function SkillsEditor({
           <Icon name="code" />
           <h2>Skills</h2>
         </div>
-        <span className="section-badge ready">Ready</span>
+        <span className={data.hardSkills.length > 0 ? "section-badge ready" : "section-badge warning"}>
+          {data.hardSkills.length > 0 ? `${data.hardSkills.length + data.softSkills.length + data.languages.length} tags` : "Add skills"}
+        </span>
       </div>
       <div className="skill-grid">
-        <label>
-          Hard skills
-          <textarea
-            name="hard-skills"
-            rows={4}
-            value={data.hardSkills.join(", ")}
-            onChange={(event) => setData({ ...data, hardSkills: parseCommaList(event.target.value) })}
-          />
-        </label>
-        <label>
-          Soft skills
-          <textarea
-            name="soft-skills"
-            rows={4}
-            value={data.softSkills.join(", ")}
-            onChange={(event) => setData({ ...data, softSkills: parseCommaList(event.target.value) })}
-          />
-        </label>
-        <label data-resume-section="languages">
-          Languages
-          <textarea
+        <TagEditor
+          label="Hard skills"
+          name="hard-skills"
+          values={data.hardSkills}
+          onChange={(hardSkills) => setData({ ...data, hardSkills })}
+        />
+        <TagEditor
+          label="Soft skills"
+          name="soft-skills"
+          values={data.softSkills}
+          onChange={(softSkills) => setData({ ...data, softSkills })}
+        />
+        <div data-resume-section="languages">
+          <TagEditor
+            label="Languages"
             name="languages"
-            rows={3}
-            value={data.languages.join(", ")}
-            onChange={(event) => setData({ ...data, languages: parseCommaList(event.target.value) })}
+            values={data.languages}
+            onChange={(languages) => setData({ ...data, languages })}
           />
-        </label>
+        </div>
       </div>
+    </section>
+  );
+}
+
+function TagEditor({
+  label,
+  name,
+  values,
+  onChange,
+}: {
+  label: string;
+  name: string;
+  values: string[];
+  onChange: (values: string[]) => void;
+}) {
+  const [draft, setDraft] = useState("");
+  const inputId = `${name}-tag-input`;
+
+  const commit = (value: string) => {
+    const incoming = value
+      .split(/[,;\n]/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (incoming.length === 0) return;
+    const seen = new Set(values.map((item) => item.toLocaleLowerCase()));
+    const next = [...values];
+    incoming.forEach((item) => {
+      const key = item.toLocaleLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        next.push(item);
+      }
+    });
+    onChange(next);
+    setDraft("");
+  };
+
+  return (
+    <div className="tag-editor" role="group" aria-labelledby={`${inputId}-label`}>
+      <label id={`${inputId}-label`} htmlFor={inputId}>{label}</label>
+      <div className="tag-list">
+        {values.map((value) => (
+          <span className="tag-chip" key={value}>
+            {value}
+            <button
+              type="button"
+              onClick={() => onChange(values.filter((item) => item !== value))}
+              aria-label={`Remove ${value}`}
+            >
+              ×
+            </button>
+          </span>
+        ))}
+        <input
+          className="tag-input"
+          id={inputId}
+          name={name}
+          autoComplete="off"
+          value={draft}
+          placeholder={values.length === 0 ? "Type a skill, then press Enter…" : "Add another…"}
+          onBlur={() => commit(draft)}
+          onChange={(event) => {
+            const nextValue = event.target.value;
+            if (/[,;\n]/.test(nextValue)) commit(nextValue);
+            else setDraft(nextValue);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" || event.key === ",") {
+              event.preventDefault();
+              commit(draft);
+            } else if (event.key === "Backspace" && draft.length === 0 && values.length > 0) {
+              onChange(values.slice(0, -1));
+            }
+          }}
+        />
+      </div>
+      <p className="tag-help">Press Enter or comma to add. Paste a comma-separated list anytime.</p>
+    </div>
+  );
+}
+
+function ImportPreview({ imported, sourceLabel }: { imported: ImportedResume; sourceLabel: string }) {
+  const normalized = normalizeResumeData(imported.data);
+  const itemCount = normalized.experience.length + normalized.projects.length + normalized.education.length;
+  return (
+    <section className="import-preview" aria-label="Import preview">
+      <span className="eyebrow">Ready to import · {sourceLabel}</span>
+      <h3>{imported.name || normalized.contact.fullName || "Imported resume"}</h3>
+      <p>{imported.targetRole || normalized.contact.headline || "No target role"}</p>
+      <dl>
+        <div><dt>Name</dt><dd>{normalized.contact.fullName || "Missing"}</dd></div>
+        <div><dt>Items</dt><dd>{itemCount}</dd></div>
+        <div><dt>Skills</dt><dd>{normalized.hardSkills.length + normalized.softSkills.length + normalized.languages.length}</dd></div>
+      </dl>
     </section>
   );
 }
@@ -1415,34 +1898,53 @@ function RailButton({
   onClick: () => void;
 }) {
   return (
-    <button className={active ? "rail-button active" : "rail-button"} onClick={onClick}>
+    <button className={active ? "rail-button active" : "rail-button"} onClick={onClick} aria-current={active ? "page" : undefined}>
       <Icon name={icon} />
       <span>{label}</span>
     </button>
   );
 }
 
-function InfoCard({ title, icon, children }: { title: string; icon: IconName; children: React.ReactNode }) {
+function DocumentHealth({ health, compact = false }: { health: ResumeHealth; compact?: boolean }) {
+  const sectionLabels: Record<keyof ResumeHealth["sectionWordCounts"], string> = {
+    header: "Header",
+    summary: "Summary",
+    experience: "Experience",
+    projects: "Projects",
+    education: "Education",
+    skills: "Skills",
+  };
+  const issueCount = health.issues.length;
   return (
-    <section className="side-card">
-      <h2>
-        <Icon name={icon} />
-        {title}
-      </h2>
-      {children}
+    <section className={`document-health side-card${compact ? " compact" : ""}`} aria-labelledby={compact ? "health-inline-title" : "health-side-title"}>
+      <div className="document-health-head">
+        <div><span className="eyebrow">Document health</span><h2 id={compact ? "health-inline-title" : "health-side-title"}>One-page readiness</h2></div>
+        <span className={`health-verdict ${health.fitsOnePage ? "ready" : "blocked"}`}>{health.fitsOnePage ? "Fits" : "PDF blocked"}</span>
+      </div>
+      <div className="health-metrics">
+        <div><span>PDF text</span><strong>{health.fontSize.toFixed(1)}pt</strong></div>
+        <div><span>Density</span><strong>{health.density}</strong></div>
+        <div><span>Words</span><strong>{health.totalWords}</strong></div>
+      </div>
+      {issueCount > 0 ? (
+        <ul className="health-issues">
+          {health.issues.map((issue) => <li className={`health-issue ${issue.severity}`} key={issue.code}><Icon name={issue.severity === "error" ? "shield" : "check"} /><span>{issue.message}</span></li>)}
+        </ul>
+      ) : (
+        <p className="health-clear"><Icon name="check" /> No blocking document issues found.</p>
+      )}
+      {!compact && (
+        <>
+          <div className="section-density">
+            <h3>Section word count</h3>
+            {Object.entries(health.sectionWordCounts).map(([section, count]) => (
+              <div key={section}><span>{sectionLabels[section as keyof typeof sectionLabels]}{health.mostVerboseSection === section ? " · most content" : ""}</span><strong>{count}</strong></div>
+            ))}
+          </div>
+          <p className="docx-note">DOCX export remains available, but pagination can differ in Word.</p>
+        </>
+      )}
     </section>
-  );
-}
-
-function HealthRow({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="health-row">
-      <span>
-        <Icon name="check" />
-        {label}
-      </span>
-      <strong>{value}</strong>
-    </div>
   );
 }
 
@@ -1792,6 +2294,7 @@ type ImportedResume = {
   profileName?: string;
   targetRole?: string;
   applicationCompany?: string;
+  applicationBrief?: ApplicationBrief;
   name?: string;
   data: ResumeData;
 };
@@ -1813,6 +2316,7 @@ function parseImportedJson(value: unknown): ImportedResume | null {
       profileName: asString(value.profileName),
       targetRole: asString(value.targetRole),
       applicationCompany: asString(value.applicationCompany),
+      applicationBrief: normalizeApplicationBrief(value.applicationBrief),
       name: asString(value.name),
       data: normalizeResumeData(value.data),
     };
@@ -1824,6 +2328,7 @@ function parseImportedJson(value: unknown): ImportedResume | null {
       profileName: asString(metadata.profileName),
       targetRole: asString(metadata.targetRole),
       applicationCompany: asString(metadata.applicationCompany),
+      applicationBrief: normalizeApplicationBrief(metadata.applicationBrief),
       name: asString(metadata.versionName) || asString(metadata.name),
       data: normalizeResumeData(value),
     };
@@ -1837,6 +2342,7 @@ function parseImportedJson(value: unknown): ImportedResume | null {
     profileName: asString(value.profileName),
     targetRole: asString(value.targetRole),
     applicationCompany: asString(value.applicationCompany),
+    applicationBrief: normalizeApplicationBrief(value.applicationBrief),
     name: asString(value.versionName) || asString(value.name),
     data: normalizeResumeData({
       contact: {
@@ -2095,40 +2601,12 @@ function makeSeedVersions(): ResumeVersion[] {
     profileName: seed.profileName,
     targetRole: seed.targetRole,
     applicationCompany: "",
+    applicationBrief: emptyApplicationBrief(),
     name: seed.name,
     data: cloneStarterResume(seed.targetRole),
     createdAt: now,
     updatedAt: now,
   }));
-}
-
-function ensureLocalVersions() {
-  const versions = readVersions();
-  if (versions.length > 0) return versions;
-  const seedVersions = makeSeedVersions();
-  writeVersions(seedVersions);
-  localStorage.setItem(NEXT_ID_KEY, String(seedVersions.length + 1));
-  return seedVersions;
-}
-
-function readVersions(): ResumeVersion[] {
-  if (typeof localStorage === "undefined") return [];
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    const versions = JSON.parse(raw) as ResumeVersion[];
-    return versions.map((version) => ({
-      ...version,
-      applicationCompany: version.applicationCompany ?? "",
-      data: normalizeResumeData(version.data),
-    }));
-  } catch {
-    return [];
-  }
-}
-
-function writeVersions(versions: ResumeVersion[]) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(versions));
 }
 
 function toListItems(versions: ResumeVersion[]): ResumeListItem[] {
@@ -2143,12 +2621,6 @@ function toListItems(versions: ResumeVersion[]): ResumeListItem[] {
     createdAt: version.createdAt,
     updatedAt: version.updatedAt,
   }));
-}
-
-function nextId() {
-  const current = Number(localStorage.getItem(NEXT_ID_KEY) ?? "1");
-  localStorage.setItem(NEXT_ID_KEY, String(current + 1));
-  return current;
 }
 
 function timestamp() {
