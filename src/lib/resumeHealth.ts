@@ -51,8 +51,8 @@ export function analyzeResumeHealth(data: ResumeData): ResumeHealth {
   if (!pdf.fitsOnePage) {
     issues.push({
       code: "pdf_overflow",
-      severity: "error",
-      message: `Shorten the resume before PDF export; it exceeds one page at ${PDF_MIN_FONT_SIZE}pt.`,
+      severity: "warning",
+      message: `This resume exports as ${pdf.pageCount} pages at ${PDF_MIN_FONT_SIZE}pt. PDF export remains available.`,
       section: mostContentHeavyBodySection(normalized),
     });
   }

@@ -1553,6 +1553,11 @@ label:has(> .optional-label) > select {
   background: var(--danger-soft);
 }
 
+.health-inline:has(.health-verdict.warning) {
+  border-left-color: var(--amber);
+  background: #fffaf0;
+}
+
 .health-inline strong {
   color: var(--ink);
   font-weight: 650;
@@ -1632,6 +1637,12 @@ label:has(> .optional-label) > select {
   border-color: #dfaaa4;
   background: var(--danger-soft);
   color: var(--danger);
+}
+
+.health-verdict.warning {
+  border-color: #e4c788;
+  background: #fff7e6;
+  color: #8a5a00;
 }
 
 .health-metrics {
@@ -2074,6 +2085,13 @@ label:has(> .optional-label) > select {
   font-family: "CalibriPDF", Calibri, "Segoe UI", Arial, sans-serif;
 }
 
+.resume-page-stack {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  gap: 16px;
+}
+
 .resume-sheet {
   display: block;
   width: 100%;
@@ -2457,6 +2475,12 @@ body:has(.preview-modal) {
   width: min(100%, 820px);
   margin-inline: auto;
   box-shadow: 0 28px 80px rgba(0, 0, 0, 0.32);
+}
+
+.preview-modal-body .resume-page-stack {
+  flex: 0 0 auto;
+  align-content: start;
+  margin-inline: auto;
 }
 
 .preview-modal-body.zoom-fit .resume-page {

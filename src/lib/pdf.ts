@@ -7,6 +7,7 @@ export type PdfLine = {
   size: number;
   x: number;
   y: number;
+  page: number;
   align?: "start" | "end";
 };
 
@@ -14,12 +15,14 @@ export type PdfRule = {
   x1: number;
   x2: number;
   y: number;
+  page: number;
 };
 
 export type PdfDot = {
   x: number;
   y: number;
   radius: number;
+  page: number;
 };
 
 export type PdfLayout = {
@@ -27,6 +30,7 @@ export type PdfLayout = {
   rules: PdfRule[];
   dots: PdfDot[];
   y: number;
+  page: number;
   fontSize: number;
   analysis: PdfLayoutAnalysis;
 };
@@ -40,6 +44,8 @@ const pageHeight = PDF_PAGE_HEIGHT;
 const marginX = 32;
 const marginTop = 34;
 const marginBottom = 34;
+const physicalBottom = 2;
+const pageStartY = pageHeight - marginTop;
 const usableWidth = pageWidth - marginX * 2;
 const encoder = new TextEncoder();
 const printableFirstChar = 32;
@@ -71,20 +77,9 @@ type TtfDescriptor = {
 
 let fontCache: Promise<Record<PdfLine["font"], PdfFontSource>> | null = null;
 
-export class PdfOverflowError extends Error {
-  readonly analysis: PdfLayoutAnalysis;
-
-  constructor(analysis: PdfLayoutAnalysis) {
-    super(`This resume does not fit on one page at the minimum ${PDF_MIN_FONT_SIZE}pt font size.`);
-    this.name = "PdfOverflowError";
-    this.analysis = analysis;
-  }
-}
-
 export async function buildPdf(data: ResumeData) {
   const state = buildResumeLayout(data);
-  if (!state.analysis.fitsOnePage) throw new PdfOverflowError(state.analysis);
-  const content = renderContent(state);
+  const content = renderContentPages(state);
   const fonts = await loadPdfFonts();
   return buildPdfDocument(content, fonts);
 }
@@ -124,7 +119,8 @@ function layoutResume(data: ResumeData, fontSize: number) {
     lines: [],
     rules: [],
     dots: [],
-    y: pageHeight - marginTop,
+    y: pageStartY,
+    page: 0,
     fontSize,
     analysis: emptyAnalysis(fontSize),
   };
@@ -143,22 +139,23 @@ function layoutResume(data: ResumeData, fontSize: number) {
   rule(state);
   state.y -= fontSize * layoutScale.headerRuleGap;
 
-  section(state, "SUMMARY");
+  section(state, "SUMMARY", firstParagraphHeight(data.summary, state.fontSize));
   paragraph(state, data.summary);
 
   if (data.experience.length > 0) {
-    section(state, "EXPERIENCE");
+    section(state, "EXPERIENCE", entryHeadingHeight(data.experience[0], state.fontSize));
     data.experience.forEach((item) => entry(state, item));
   }
 
   if (data.projects.length > 0) {
-    section(state, "PROJECTS");
+    section(state, "PROJECTS", entryHeadingHeight(data.projects[0], state.fontSize));
     data.projects.forEach((item) => entry(state, item));
   }
 
   if (data.education.length > 0) {
-    section(state, "EDUCATION");
+    section(state, "EDUCATION", educationHeadingHeight(data.education[0], state.fontSize));
     data.education.forEach((item) => {
+      ensureSpace(state, educationHeadingHeight(item, state.fontSize));
       twoColumn(state, item.school, item.location, "bold");
       twoColumn(state, item.degree, [item.start, item.end].filter(Boolean).join(" - "), "italic");
       splitLines(item.details).forEach((line) => paragraph(state, line));
@@ -167,7 +164,7 @@ function layoutResume(data: ResumeData, fontSize: number) {
   }
 
   if (data.hardSkills.length > 0 || data.softSkills.length > 0 || data.languages.length > 0) {
-    section(state, "SKILLS & LANGUAGES");
+    section(state, "SKILLS & LANGUAGES", textBlockHeight(1, state.fontSize));
     if (data.hardSkills.length > 0) labeledParagraph(state, "Hard skills:", data.hardSkills.join(", "));
     if (data.softSkills.length > 0) labeledParagraph(state, "Soft skills:", data.softSkills.join(", "));
     if (data.languages.length > 0) labeledParagraph(state, "Languages:", data.languages.join(", "));
@@ -177,17 +174,23 @@ function layoutResume(data: ResumeData, fontSize: number) {
 }
 
 function fitsOnPage(layout: PdfLayout) {
-  return layout.y >= marginBottom;
+  return layoutPageCount(layout) === 1;
 }
 
 function withAnalysis(layout: PdfLayout) {
   const availableHeight = pageHeight - marginTop - marginBottom;
-  const usedHeight = pageHeight - marginTop - layout.y;
-  const overflowByPoints = Math.max(0, marginBottom - layout.y);
+  const pageCount = layoutPageCount(layout);
+  const physicalPageCapacity = pageStartY - physicalBottom;
+  const lastPageUsedHeight = pageStartY - lowestDrawnY(layout, pageCount - 1);
+  const usedHeight = (pageCount - 1) * physicalPageCapacity + lastPageUsedHeight;
+  // The 34pt bottom margin is an advisory readability target. Pagination only
+  // occurs at the physical safe boundary so valid page content is never lost.
+  const overflowByPoints = Math.max(0, usedHeight - physicalPageCapacity);
   const ratio = usedHeight / availableHeight;
-  const fitsOnePage = overflowByPoints === 0;
+  const fitsOnePage = pageCount === 1;
   layout.analysis = {
     fitsOnePage,
+    pageCount,
     fontSize: layout.fontSize,
     density: fitsOnePage ? (ratio <= 0.88 ? "comfortable" : "tight") : "overflow",
     usedHeight,
@@ -197,9 +200,28 @@ function withAnalysis(layout: PdfLayout) {
   return layout;
 }
 
+function layoutPageCount(layout: PdfLayout) {
+  return Math.max(
+    1,
+    ...layout.lines.map((line) => line.page + 1),
+    ...layout.rules.map((rule) => rule.page + 1),
+    ...layout.dots.map((dot) => dot.page + 1),
+  );
+}
+
+function lowestDrawnY(layout: PdfLayout, page: number) {
+  return Math.min(
+    pageStartY,
+    ...layout.lines.filter((line) => line.page === page).map((line) => line.y - textDescent(line.size)),
+    ...layout.rules.filter((rule) => rule.page === page).map((rule) => rule.y),
+    ...layout.dots.filter((dot) => dot.page === page).map((dot) => dot.y - dot.radius),
+  );
+}
+
 function emptyAnalysis(fontSize: number): PdfLayoutAnalysis {
   return {
     fitsOnePage: true,
+    pageCount: 1,
     fontSize,
     density: "comfortable",
     usedHeight: 0,
@@ -208,7 +230,11 @@ function emptyAnalysis(fontSize: number): PdfLayoutAnalysis {
   };
 }
 
-function section(state: PdfLayout, title: string) {
+function section(state: PdfLayout, title: string, firstContentHeight: number) {
+  const sectionChromeHeight =
+    state.fontSize *
+    (layoutScale.sectionTopGap + layoutScale.sectionRuleGap + layoutScale.sectionContentGap);
+  ensureSpace(state, sectionChromeHeight + firstContentHeight);
   state.y -= state.fontSize * layoutScale.sectionTopGap;
   addRawLine(state, title, "bold", state.fontSize * 1.02, marginX, state.y);
   state.y -= state.fontSize * layoutScale.sectionRuleGap;
@@ -217,6 +243,7 @@ function section(state: PdfLayout, title: string) {
 }
 
 function entry(state: PdfLayout, item: ResumeItem) {
+  ensureSpace(state, entryHeadingHeight(item, state.fontSize));
   twoColumn(state, item.organization, item.location, "bold");
   twoColumn(state, item.role, [item.start, item.end].filter(Boolean).join(" - "), "italic");
   if (item.impact) paragraph(state, item.impact, "italic");
@@ -239,7 +266,15 @@ function bulletLine(state: PdfLayout, text: string) {
   const width = pageWidth - marginX - textX;
   const lines = wrapText(text, width, state.fontSize, "regular");
   lines.forEach((line, index) => {
-    if (index === 0) state.dots.push({ x: dotX, y: state.y + state.fontSize * 0.32, radius: state.fontSize * 0.14 });
+    ensureTextLine(state, state.fontSize);
+    if (index === 0) {
+      state.dots.push({
+        x: dotX,
+        y: state.y + state.fontSize * 0.32,
+        radius: state.fontSize * 0.14,
+        page: state.page,
+      });
+    }
     addRawLine(state, line, "regular", state.fontSize, textX, state.y);
     state.y -= lineHeight(state.fontSize);
   });
@@ -248,15 +283,67 @@ function bulletLine(state: PdfLayout, text: string) {
 function twoColumn(state: PdfLayout, left: string, right: string, font: PdfLine["font"]) {
   const rightWidth = right ? textWidth(right, state.fontSize, "regular") : 0;
   const leftWidth = usableWidth - rightWidth - 14;
-  const leftLines = wrapText(left, leftWidth, state.fontSize, font);
+  const leftLines = twoColumnLines(left, right, leftWidth, state.fontSize, font);
 
   leftLines.forEach((line, index) => {
+    ensureTextLine(state, state.fontSize);
     addRawLine(state, line, font, state.fontSize, marginX, state.y);
     if (index === 0 && right) {
       addRawLine(state, right, "regular", state.fontSize, pageWidth - marginX, state.y, "end");
     }
     state.y -= lineHeight(state.fontSize);
   });
+}
+
+function twoColumnLines(left: string, right: string, leftWidth: number, size: number, font: PdfLine["font"]) {
+  const lines = wrapText(left, leftWidth, size, font);
+  return lines.length > 0 ? lines : right ? [""] : [];
+}
+
+function twoColumnLineCount(left: string, right: string, size: number, font: PdfLine["font"]) {
+  const rightWidth = right ? textWidth(right, size, "regular") : 0;
+  return twoColumnLines(left, right, usableWidth - rightWidth - 14, size, font).length;
+}
+
+function entryHeadingHeight(item: ResumeItem, size: number) {
+  const lineCount =
+    twoColumnLineCount(item.organization, item.location, size, "bold") +
+    twoColumnLineCount(item.role, [item.start, item.end].filter(Boolean).join(" - "), size, "italic");
+  return textBlockHeight(lineCount, size);
+}
+
+function educationHeadingHeight(
+  item: ResumeData["education"][number],
+  size: number,
+) {
+  const lineCount =
+    twoColumnLineCount(item.school, item.location, size, "bold") +
+    twoColumnLineCount(item.degree, [item.start, item.end].filter(Boolean).join(" - "), size, "italic");
+  return textBlockHeight(lineCount, size);
+}
+
+function firstParagraphHeight(text: string, size: number) {
+  return text.trim() ? textBlockHeight(1, size) : 0;
+}
+
+function textBlockHeight(lineCount: number, size: number) {
+  return lineCount > 0 ? (lineCount - 1) * lineHeight(size) + textDescent(size) : 0;
+}
+
+function ensureTextLine(state: PdfLayout, size: number) {
+  ensureSpace(state, textDescent(size));
+}
+
+function ensureSpace(state: PdfLayout, visualHeight: number) {
+  if (state.y - visualHeight >= physicalBottom) return;
+  // Oversized blocks are allowed to split through their individual line checks;
+  // avoid creating an empty page when even a fresh page cannot hold the group.
+  if (state.y < pageStartY - 0.01) newPage(state);
+}
+
+function newPage(state: PdfLayout) {
+  state.page += 1;
+  state.y = pageStartY;
 }
 
 function drawCentered(state: PdfLayout, text: string, font: PdfLine["font"], size: number) {
@@ -266,6 +353,7 @@ function drawCentered(state: PdfLayout, text: string, font: PdfLine["font"], siz
 }
 
 function addLine(state: PdfLayout, text: string, font: PdfLine["font"], size: number, x: number) {
+  ensureTextLine(state, size);
   addRawLine(state, text, font, size, x, state.y);
   state.y -= lineHeight(size);
 }
@@ -280,11 +368,11 @@ function addRawLine(
   align: PdfLine["align"] = "start",
 ) {
   if (!text) return;
-  state.lines.push({ text, font, size, x, y, align });
+  state.lines.push({ text, font, size, x, y, page: state.page, align });
 }
 
 function rule(state: PdfLayout) {
-  state.rules.push({ x1: marginX, x2: pageWidth - marginX, y: state.y });
+  state.rules.push({ x1: marginX, x2: pageWidth - marginX, y: state.y, page: state.page });
 }
 
 function wrapText(text: string, maxWidth: number, size: number, font: PdfLine["font"]) {
@@ -310,6 +398,10 @@ function lineHeight(size: number) {
   return size * 1.36;
 }
 
+function textDescent(size: number) {
+  return Math.max(1, size * 0.24);
+}
+
 function textWidth(text: string, size: number, font: PdfLine["font"]) {
   const factor = font === "bold" ? 0.48 : font === "italic" ? 0.46 : 0.44;
   return toPdfText(text).length * size * factor;
@@ -322,24 +414,27 @@ function splitLines(value: string) {
     .filter(Boolean);
 }
 
-function renderContent(state: PdfLayout) {
-  const commands: string[] = ["0 0 0 rg", "0.5 w"];
+function renderContentPages(state: PdfLayout) {
+  const pageCount = layoutPageCount(state);
+  const pages = Array.from({ length: pageCount }, () => ["0 0 0 rg", "0.5 w"]);
 
   state.rules.forEach((item) => {
-    commands.push(`${n(item.x1)} ${n(item.y)} m ${n(item.x2)} ${n(item.y)} l S`);
+    pages[item.page].push(`${n(item.x1)} ${n(item.y)} m ${n(item.x2)} ${n(item.y)} l S`);
   });
 
   state.dots.forEach((dot) => {
-    commands.push(circle(dot.x, dot.y, dot.radius));
+    pages[dot.page].push(circle(dot.x, dot.y, dot.radius));
   });
 
   state.lines.forEach((line) => {
     const font = line.font === "bold" ? "F2" : line.font === "italic" ? "F3" : "F1";
     const x = line.align === "end" ? line.x - textWidth(line.text, line.size, line.font) : line.x;
-    commands.push(`BT /${font} ${n(line.size)} Tf ${n(x)} ${n(line.y)} Td (${escapePdf(line.text)}) Tj ET`);
+    pages[line.page].push(
+      `BT /${font} ${n(line.size)} Tf ${n(x)} ${n(line.y)} Td (${escapePdf(line.text)}) Tj ET`,
+    );
   });
 
-  return commands.join("\n");
+  return pages.map((commands) => commands.join("\n"));
 }
 
 function circle(x: number, y: number, radius: number) {
@@ -375,18 +470,26 @@ async function loadPdfFont(path: string, baseName: string, style: PdfLine["font"
   };
 }
 
-function buildPdfDocument(content: string, fonts: Record<PdfLine["font"], PdfFontSource>) {
-  const fontObjectStart = 5;
+function buildPdfDocument(contents: string[], fonts: Record<PdfLine["font"], PdfFontSource>) {
+  const pageCount = contents.length;
+  const firstPageObject = 3;
+  const firstContentObject = firstPageObject + pageCount;
+  const fontObjectStart = firstContentObject + pageCount;
   const regular = fontObjects(fonts.regular, fontObjectStart);
   const bold = fontObjects(fonts.bold, fontObjectStart + 4);
   const italic = fontObjects(fonts.italic, fontObjectStart + 8);
+  const pageObjects = contents.map((_, index) =>
+    pdfText(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /Font << /F1 ${fontObjectStart} 0 R /F2 ${fontObjectStart + 4} 0 R /F3 ${fontObjectStart + 8} 0 R >> >> /Contents ${firstContentObject + index} 0 R >>`,
+    ),
+  );
+  const contentObjects = contents.map((content) => pdfStream(encoder.encode(content), ""));
+  const pageKids = pageObjects.map((_, index) => `${firstPageObject + index} 0 R`).join(" ");
   const objects: PdfObject[] = [
     pdfText("<< /Type /Catalog /Pages 2 0 R >>"),
-    pdfText("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
-    pdfText(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /Font << /F1 ${fontObjectStart} 0 R /F2 ${fontObjectStart + 4} 0 R /F3 ${fontObjectStart + 8} 0 R >> >> /Contents 4 0 R >>`,
-    ),
-    pdfStream(encoder.encode(content), ""),
+    pdfText(`<< /Type /Pages /Kids [${pageKids}] /Count ${pageCount} >>`),
+    ...pageObjects,
+    ...contentObjects,
     ...regular,
     ...bold,
     ...italic,

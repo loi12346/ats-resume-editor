@@ -8,7 +8,6 @@ import { analyzeJobKeywordCoverage } from "@/lib/jobBrief";
 import {
   buildPdf,
   buildResumeLayout,
-  PdfOverflowError,
   PDF_MIN_FONT_SIZE,
   PDF_PAGE_HEIGHT,
   PDF_PAGE_WIDTH,
@@ -513,13 +512,9 @@ export function ResumeEditor() {
 
   async function printPdf() {
     if (!data) return;
-    if (!analyzeResumeHealth(data).fitsOnePage) {
-      setStatus(`PDF blocked: shorten the resume to fit one page at ${PDF_MIN_FONT_SIZE}pt`);
-      setActiveMenu(null);
-      return;
-    }
-    const saved = saveVersion();
+    const saved = saveVersion({ quiet: true });
     const version = saved ?? current;
+    setIsWorking(true);
     try {
       await document.fonts.ready;
       const pdf = await buildPdf(normalizeResumeData(data));
@@ -529,12 +524,10 @@ export function ResumeEditor() {
       );
       setStatus("PDF exported");
       setActiveMenu(null);
-    } catch (error) {
-      setStatus(
-        error instanceof PdfOverflowError
-          ? `PDF blocked: resume exceeds one page at ${PDF_MIN_FONT_SIZE}pt`
-          : "PDF export failed",
-      );
+    } catch {
+      setStatus("PDF export failed");
+    } finally {
+      setIsWorking(false);
     }
   }
 
@@ -796,8 +789,8 @@ export function ResumeEditor() {
               </button>
               {activeMenu === "export" && (
                 <div className="menu-panel" role="group" aria-label="Export options">
-                  <button className="menu-item" onClick={printPdf} disabled={!health.fitsOnePage || isWorking}>
-                    <Icon name="pdf" /><span><strong>PDF</strong><small>{health.fitsOnePage ? `One page · ${health.fontSize.toFixed(1)}pt` : `Blocked · exceeds one page at ${PDF_MIN_FONT_SIZE}pt`}</small></span>
+                  <button className="menu-item" onClick={printPdf} disabled={!canDownload || isWorking}>
+                    <Icon name="pdf" /><span><strong>PDF</strong><small>{health.pdf.pageCount} {health.pdf.pageCount === 1 ? "page" : "pages"} · {health.fontSize.toFixed(1)}pt</small></span>
                   </button>
                   <button className="menu-item" onClick={downloadDocx} disabled={isWorking}>
                     <Icon name="docx" /><span><strong>DOCX</strong><small>May exceed one page in Word</small></span>
@@ -956,9 +949,9 @@ export function ResumeEditor() {
               {activeTab === "content" && (
                 <aside className="preview-column content-preview" aria-label="Layout overview and document health">
                   <section className="preview-pane">
-                    <div className="preview-head"><div><span className="eyebrow">Layout overview</span><h2>A4 · one page</h2></div><button className="icon-button" onClick={openPreview} aria-label="Expand preview"><Icon name="expand" /></button></div>
+                    <div className="preview-head"><div><span className="eyebrow">Layout overview</span><h2>A4 · {health.pdf.pageCount} {health.pdf.pageCount === 1 ? "page" : "pages"}</h2></div><button className="icon-button" onClick={openPreview} aria-label="Expand preview"><Icon name="expand" /></button></div>
                     <ResumePreview data={data} />
-                    {!health.fitsOnePage && <p className="preview-overflow">Overflow at {PDF_MIN_FONT_SIZE}pt — shorten the highlighted dense sections.</p>}
+                    {!health.fitsOnePage && <p className="preview-overflow">This layout exports as {health.pdf.pageCount} pages at {PDF_MIN_FONT_SIZE}pt. PDF export remains available.</p>}
                   </section>
                   <DocumentHealth health={health} />
                 </aside>
@@ -985,7 +978,7 @@ export function ResumeEditor() {
                 <button ref={previewCloseRef} onClick={() => setIsPreviewExpanded(false)}>Close</button>
               </div>
             </div>
-            {!health.fitsOnePage && <div className="preview-overflow" role="alert">PDF export is blocked because this content exceeds one page at the minimum {PDF_MIN_FONT_SIZE}pt size.</div>}
+            {!health.fitsOnePage && <div className="preview-overflow" role="status">This layout exports as {health.pdf.pageCount} pages at {PDF_MIN_FONT_SIZE}pt. PDF export remains available.</div>}
             <div className={`preview-modal-body zoom-${previewZoom}`}><ResumePreview data={data} /></div>
           </section>
         </div>
@@ -1709,54 +1702,64 @@ function ImportPreview({ imported, sourceLabel }: { imported: ImportedResume; so
 
 function ResumePreview({ data }: { data: ResumeData }) {
   const layout = buildResumeLayout(data);
+  const pageCount = Math.max(
+    1,
+    ...layout.lines.map((line) => line.page + 1),
+    ...layout.rules.map((rule) => rule.page + 1),
+    ...layout.dots.map((dot) => dot.page + 1),
+  );
 
   return (
-    <article className="resume-page">
-      <svg
-        aria-label="Resume export preview"
-        className="resume-sheet"
-        role="img"
-        viewBox={`0 0 ${PDF_PAGE_WIDTH} ${PDF_PAGE_HEIGHT}`}
-      >
-        <rect fill="#ffffff" height={PDF_PAGE_HEIGHT} width={PDF_PAGE_WIDTH} x="0" y="0" />
-        {layout.rules.map((rule, index) => (
-          <line
-            key={`rule-${index}`}
-            stroke="#111111"
-            strokeWidth="0.5"
-            x1={rule.x1}
-            x2={rule.x2}
-            y1={PDF_PAGE_HEIGHT - rule.y}
-            y2={PDF_PAGE_HEIGHT - rule.y}
-          />
-        ))}
-        {layout.dots.map((dot, index) => (
-          <circle
-            cx={dot.x}
-            cy={PDF_PAGE_HEIGHT - dot.y}
-            fill="#111111"
-            key={`dot-${index}`}
-            r={dot.radius}
-          />
-        ))}
-        {layout.lines.map((line, index) => (
-          <text
-            dominantBaseline="alphabetic"
-            fill="#111111"
-            fontFamily="CalibriPDF, Calibri, Segoe UI, Arial, sans-serif"
-            fontSize={line.size}
-            fontStyle={line.font === "italic" ? "italic" : "normal"}
-            fontWeight={line.font === "bold" ? 700 : 400}
-            key={`${line.text}-${index}`}
-            textAnchor={line.align === "end" ? "end" : "start"}
-            x={line.x}
-            y={PDF_PAGE_HEIGHT - line.y}
+    <div className="resume-page-stack" role="group" aria-label={`Resume export preview · ${pageCount} page${pageCount === 1 ? "" : "s"}`}>
+      {Array.from({ length: pageCount }, (_, page) => (
+        <article className="resume-page" key={`preview-page-${page}`}>
+          <svg
+            aria-label={`Resume export preview · page ${page + 1} of ${pageCount}`}
+            className="resume-sheet"
+            role="img"
+            viewBox={`0 0 ${PDF_PAGE_WIDTH} ${PDF_PAGE_HEIGHT}`}
           >
-            {line.text}
-          </text>
-        ))}
-      </svg>
-    </article>
+            <rect fill="#ffffff" height={PDF_PAGE_HEIGHT} width={PDF_PAGE_WIDTH} x="0" y="0" />
+            {layout.rules.filter((rule) => rule.page === page).map((rule, index) => (
+              <line
+                key={`rule-${page}-${index}`}
+                stroke="#111111"
+                strokeWidth="0.5"
+                x1={rule.x1}
+                x2={rule.x2}
+                y1={PDF_PAGE_HEIGHT - rule.y}
+                y2={PDF_PAGE_HEIGHT - rule.y}
+              />
+            ))}
+            {layout.dots.filter((dot) => dot.page === page).map((dot, index) => (
+              <circle
+                cx={dot.x}
+                cy={PDF_PAGE_HEIGHT - dot.y}
+                fill="#111111"
+                key={`dot-${page}-${index}`}
+                r={dot.radius}
+              />
+            ))}
+            {layout.lines.filter((line) => line.page === page).map((line, index) => (
+              <text
+                dominantBaseline="alphabetic"
+                fill="#111111"
+                fontFamily="CalibriPDF, Calibri, Segoe UI, Arial, sans-serif"
+                fontSize={line.size}
+                fontStyle={line.font === "italic" ? "italic" : "normal"}
+                fontWeight={line.font === "bold" ? 700 : 400}
+                key={`${page}-${line.text}-${index}`}
+                textAnchor={line.align === "end" ? "end" : "start"}
+                x={line.x}
+                y={PDF_PAGE_HEIGHT - line.y}
+              >
+                {line.text}
+              </text>
+            ))}
+          </svg>
+        </article>
+      ))}
+    </div>
   );
 }
 
@@ -1919,7 +1922,7 @@ function DocumentHealth({ health, compact = false }: { health: ResumeHealth; com
     <section className={`document-health side-card${compact ? " compact" : ""}`} aria-labelledby={compact ? "health-inline-title" : "health-side-title"}>
       <div className="document-health-head">
         <div><span className="eyebrow">Document health</span><h2 id={compact ? "health-inline-title" : "health-side-title"}>One-page readiness</h2></div>
-        <span className={`health-verdict ${health.fitsOnePage ? "ready" : "blocked"}`}>{health.fitsOnePage ? "Fits" : "PDF blocked"}</span>
+        <span className={`health-verdict ${health.fitsOnePage ? "ready" : "warning"}`}>{health.fitsOnePage ? "Fits one page" : `${health.pdf.pageCount} pages`}</span>
       </div>
       <div className="health-metrics">
         <div><span>PDF text</span><strong>{health.fontSize.toFixed(1)}pt</strong></div>
@@ -1931,7 +1934,7 @@ function DocumentHealth({ health, compact = false }: { health: ResumeHealth; com
           {health.issues.map((issue) => <li className={`health-issue ${issue.severity}`} key={issue.code}><Icon name={issue.severity === "error" ? "shield" : "check"} /><span>{issue.message}</span></li>)}
         </ul>
       ) : (
-        <p className="health-clear"><Icon name="check" /> No blocking document issues found.</p>
+        <p className="health-clear"><Icon name="check" /> No document issues found.</p>
       )}
       {!compact && (
         <>

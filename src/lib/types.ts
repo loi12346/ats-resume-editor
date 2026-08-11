@@ -82,6 +82,7 @@ export type PdfLayoutDensity = "comfortable" | "tight" | "overflow";
 
 export type PdfLayoutAnalysis = {
   fitsOnePage: boolean;
+  pageCount: number;
   fontSize: number;
   density: PdfLayoutDensity;
   usedHeight: number;
