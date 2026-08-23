@@ -147,11 +147,23 @@ type TtfDescriptor = {
 };
 
 export async function generateResumePdf(options: GenerateResumePdfOptions): Promise<GenerateResumePdfResult> {
-  const fonts = typeof options.fonts === "function" ? await options.fonts() : options.fonts;
+  const fonts = await resolvePdfFonts(options.fonts);
   const preparedFonts = preparePdfFonts(fonts);
   const layout = buildResumeLayout(options.data);
   const content = renderContentPages(layout);
   return { pdf: buildPdfDocument(content, preparedFonts), layout };
+}
+
+async function resolvePdfFonts(fonts: PdfFontInput): Promise<PdfFontBytes> {
+  if (typeof fonts !== "function") return fonts;
+  try {
+    return await fonts();
+  } catch (cause) {
+    if (cause instanceof PdfFontError) throw cause;
+    throw new PdfFontError(`PDF font loader failed: ${cause instanceof Error ? cause.message : String(cause)}`, {
+      cause,
+    });
+  }
 }
 
 export function buildResumeLayout(data: ResumeData) {

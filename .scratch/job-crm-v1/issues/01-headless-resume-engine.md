@@ -59,3 +59,4 @@ The engine does no I/O, never calls `fetch`, and references no browser globals; 
 ### Deviations
 
 None functional. Two notes: (1) result type is `Uint8Array<ArrayBuffer>` rather than bare `Uint8Array` to satisfy TS 5.7+ `BlobPart` variance for the legacy Blob download path; (2) `loadNodePdfFonts` was placed outside the engine file purely to keep the engine import-graph free of Node builtins.
+Review fixes (unused Node imports in pdf.ts, no-op assertion, loader-rejection wrapping, browser font cache restored, test dedupe, codex.md pointer, removed speculative generateResumePdfFromDisk) landed in follow-up commit noted here: PENDING-SHA.

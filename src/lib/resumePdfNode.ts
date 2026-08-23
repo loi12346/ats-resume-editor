@@ -1,8 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { generateResumePdf } from "./resumePdfEngine";
-import type { GenerateResumePdfOptions, GenerateResumePdfResult, PdfFontBytes } from "./resumePdfEngine";
+import type { PdfFontBytes } from "./resumePdfEngine";
 
 /** Server-side default locations of the shipped Calibri TTF assets. */
 const NODE_FONT_PATHS: Record<keyof PdfFontBytes, string> = {
@@ -24,16 +23,4 @@ export async function loadNodePdfFonts(publicDir: string = join(process.cwd(), "
     }),
   );
   return Object.fromEntries(entries) as PdfFontBytes;
-}
-
-/**
- * Convenience wrapper: generates a resume PDF in Node using the fonts shipped
- * under `public/fonts`. Equivalent to `generateResumePdf({ data, fonts })`
- * with {@link loadNodePdfFonts} supplying the bytes.
- */
-export async function generateResumePdfFromDisk(
-  options: Omit<GenerateResumePdfOptions, "fonts"> & { publicDir?: string },
-): Promise<GenerateResumePdfResult> {
-  const { publicDir, ...rest } = options;
-  return generateResumePdf({ ...rest, fonts: () => loadNodePdfFonts(publicDir) });
 }

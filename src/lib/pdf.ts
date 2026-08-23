@@ -1,6 +1,3 @@
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-
 import { generateResumePdf, PdfFontError } from "./resumePdfEngine";
 import type { PdfFontBytes } from "./resumePdfEngine";
 import type { ResumeData } from "./types";
@@ -30,21 +27,24 @@ export type {
  * Legacy browser entry point kept for the existing editor UI until it is
  * retired. Fetches the Calibri TTF assets from public URLs and feeds them into
  * the headless engine — all rendering logic lives in `./resumePdfEngine`, which
- * never touches `fetch` or browser globals itself. New callers should use
- * {@link generateResumePdf} directly.
+ * never touches `fetch` or browser globals itself. Font bytes are fetched once
+ * per page load and cached, matching the legacy behavior. New callers should
+ * use {@link generateResumePdf} directly.
  */
 export async function buildPdf(data: ResumeData): Promise<Uint8Array<ArrayBuffer>> {
   const result = await generateResumePdf({ data, fonts: loadBrowserPdfFonts });
   return result.pdf;
 }
 
-async function loadBrowserPdfFonts(): Promise<PdfFontBytes> {
-  const [regular, bold, italic] = await Promise.all([
+let browserFontCache: Promise<PdfFontBytes> | null = null;
+
+function loadBrowserPdfFonts(): Promise<PdfFontBytes> {
+  browserFontCache ??= Promise.all([
     loadBrowserFont("/fonts/calibri-regular.ttf"),
     loadBrowserFont("/fonts/calibri-bold.ttf"),
     loadBrowserFont("/fonts/calibri-italic.ttf"),
-  ]);
-  return { regular, bold, italic };
+  ]).then(([regular, bold, italic]) => ({ regular, bold, italic }));
+  return browserFontCache;
 }
 
 async function loadBrowserFont(path: string): Promise<Uint8Array> {

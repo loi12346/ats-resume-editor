@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   generateResumePdf,
+  PDF_MIN_FONT_SIZE,
   PDF_PAGE_HEIGHT,
   PdfFontError,
 } from "../src/lib/resumePdfEngine";
@@ -59,17 +60,7 @@ function overflowingResume(): ResumeData {
 }
 
 async function diskFonts(): Promise<PdfFontBytes> {
-  const dir = join(process.cwd(), "public", "fonts");
-  const [regular, bold, italic] = await Promise.all([
-    readFile(join(dir, "calibri-regular.ttf")),
-    readFile(join(dir, "calibri-bold.ttf")),
-    readFile(join(dir, "calibri-italic.ttf")),
-  ]);
-  return {
-    regular: new Uint8Array(regular),
-    bold: new Uint8Array(bold),
-    italic: new Uint8Array(italic),
-  };
+  return loadNodePdfFonts();
 }
 
 describe("headless resume PDF engine contract", () => {
@@ -82,7 +73,7 @@ describe("headless resume PDF engine contract", () => {
 
     expect(pdf).toBeInstanceOf(Uint8Array);
     expect(source.startsWith("%PDF-1.4")).toBe(true);
-    expect(source.trimEnd().endsWith("%%EOF"));
+    expect(source.trimEnd().endsWith("%%EOF")).toBe(true);
     expect(source.match(/\/Type \/Page\b/g)).toHaveLength(1);
     expect(source).toContain("/Count 1");
     expect(layout.analysis.pageCount).toBe(1);
@@ -113,7 +104,7 @@ describe("headless resume PDF engine contract", () => {
     expect(layout.analysis.pageCount).toBe(pageCount);
     expect(layout.analysis.fitsOnePage).toBe(false);
     expect(layout.analysis.density).toBe("overflow");
-    expect(layout.analysis.fontSize).toBe(8);
+    expect(layout.analysis.fontSize).toBe(PDF_MIN_FONT_SIZE);
     expect(source).toContain("measurable12-74");
 
     const textYCoordinates = [...source.matchAll(/BT \/F\d [\d.]+ Tf [-\d.]+ ([-\d.]+) Td/g)].map(
@@ -136,6 +127,12 @@ describe("headless resume PDF engine contract", () => {
     expect(source.startsWith("%PDF-1.4")).toBe(true);
     expect(source).toContain("(KATHERINE JOHNSON)");
     expect(layout.analysis.pageCount).toBe(1);
+  });
+
+  it("wraps a rejecting async font loader in PdfFontError", async () => {
+    await expect(
+      generateResumePdf({ data: baseResume(), fonts: () => Promise.reject(new Error("ENOENT-ish")) }),
+    ).rejects.toBeInstanceOf(PdfFontError);
   });
 
   it("rejects a missing font style with PdfFontError instead of emitting a PDF", async () => {
