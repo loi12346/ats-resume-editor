@@ -6,7 +6,7 @@
 
 **Unblocks:** 03 — Connect Search Settings to a Dedicated Chrome Refill; 05 — Make the New Queue Fast to Triage; 07 — Onboard and Maintain Macro CV Profiles.
 
-**Status:** complete
+**Status:** complete (merged as 23d101c)
 
 - [x] A new local database starts empty and becomes the sole source of Job and application state.
 - [x] A minimal Search Target and manual Refill action can request one deterministic fake Job.
