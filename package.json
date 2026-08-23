@@ -10,6 +10,7 @@
     "typecheck": "next typegen && tsc --noEmit"
   },
   "dependencies": {
+    "better-sqlite3": "^13.0.3",
     "next": "latest",
     "react": "latest",
     "react-dom": "latest"
@@ -18,10 +19,12 @@
     "postcss": "8.5.10"
   },
   "devDependencies": {
+    "@playwright/test": "^1.62.1",
     "@types/node": "latest",
     "@types/react": "latest",
     "@types/react-dom": "latest",
     "typescript": "latest",
-    "vitest": "^4.1.10"
+    "vitest": "^4.1.10",
+    "@types/better-sqlite3": "^9.6.0"
   }
 }
