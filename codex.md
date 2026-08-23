@@ -81,8 +81,8 @@ The core workflow is:
   - Sample/default resume content.
   - Must stay generic and not contain the user's personal info.
 
-- `src/lib/pdf.ts`
-  - Custom A4 PDF layout and PDF writer.
+- `src/lib/resumePdfEngine.ts`
+  - Custom A4 PDF layout and PDF writer (headless engine; `src/lib/pdf.ts` is a thin browser adapter that re-exports it).
   - Also exports `buildResumeLayout`, which the preview uses.
   - This file is the source of truth for one-page PDF layout behavior.
 
