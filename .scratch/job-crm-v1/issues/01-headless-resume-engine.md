@@ -6,7 +6,7 @@
 
 **Unblocks:** 02 — Prove the First CRM Tracer.
 
-**Status:** ready-for-agent
+**Status:** complete
 
 - [ ] A documented engine contract accepts normalized ResumeData and an explicit server-side font source.
 - [ ] The contract returns valid PDF bytes and layout analysis in a Node runtime without depending on `window`, `document`, browser-relative font URLs, or implicit global fetch behavior.
