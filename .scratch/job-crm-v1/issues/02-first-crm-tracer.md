@@ -57,8 +57,8 @@ root-cause fixes).
 - Empty DB as sole record: e2e step 1 + `db.test.ts` (fresh DB empty; restart
   recovery tests).
 - Minimal target + manual refill: e2e step 2 (`refill-status`, one row).
-- Dedup + visible score reasons: `adapters.test.ts`/`service.test.ts` dedup
-  cases; e2e asserts all four component labels; manual run showed total 97
+- Dedup + visible score reasons: `db.test.ts` dedup cases (LinkedIn-ID
+  primary, URL fallback, stage preservation); e2e asserts all four component labels; manual run showed total 97
   with per-component reasons.
 - Interested → persisted Application Resume: e2e step 5 (detail shows resume
   by `fake-tailoring-agent`).
@@ -74,3 +74,15 @@ root-cause fixes).
 
 None from acceptance criteria. Note for Ticket 05+: row-level PDF link is a
 Ready-only affordance; after Applied the artifact is reached from Job Detail.
+Also deferred to later tickets (review findings, not blockers): processing
+statuses remain conflated with the Interested stage until Ticket 05 separates
+them per spec; `recordApplied` does not yet guard stage transitions (UI only
+exposes Applied on Ready) — hardening belongs to Ticket 11/12.
+
+### Review-fix commit
+
+Code-review findings addressed in `fix(crm): address dual-axis review
+findings` — removed duplicate `ApplicationResume` type + dead UI code,
+deduped canonical-URL normalization into `db.normalizeCanonicalUrl`, moved
+`@types/better-sqlite3` to devDependencies, added JSON-error handling to
+GET /api/crm/jobs/[id]. Full suite re-verified green after fixes.

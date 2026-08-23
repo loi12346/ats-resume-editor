@@ -20,10 +20,7 @@ type JobDetail = {
   artifact: { fileName: string; byteSize: number; createdAt: string } | null;
 };
 
-const STAGE_ORDER = ["New", "Interested", "Ready", "Applied"];
-
 function StageBadge({ stage }: { stage: Job["stage"] }) {
-  const reached = STAGE_ORDER.indexOf(stage) >= 0;
   return (
     <span
       data-stage={stage}
@@ -46,7 +43,6 @@ function StageBadge({ stage }: { stage: Job["stage"] }) {
       }}
     >
       {stage}
-      {!reached ? "" : ""}
     </span>
   );
 }

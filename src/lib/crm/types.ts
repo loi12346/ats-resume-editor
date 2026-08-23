@@ -66,13 +66,6 @@ export type JobSummaryInput = {
   postedAt: string | null;
 };
 
-export type ApplicationResume = {
-  id: number;
-  jobId: number;
-  resumeData: ResumeDataLike;
-  generatedBy: string;
-  createdAt: string;
-};
 
 /**
  * Structural subset of the legacy `ResumeData` type kept CRM-side so the CRM

@@ -10,6 +10,7 @@ import {
   getJob,
   listJobs,
   markSearchTargetRan,
+  normalizeCanonicalUrl,
   openCrmDb,
   recordApplied,
   saveArtifact,
@@ -156,7 +157,7 @@ export class CrmService {
     let updated = 0;
     for (const summary of summaries) {
       const knownBefore =
-        findJobByIdentity(this.db, summary.linkedInJobId, canonicalUrlOf(summary.url)) !== null;
+        findJobByIdentity(this.db, summary.linkedInJobId, normalizeCanonicalUrl(summary.url)) !== null;
       upsertJobFromRefill(this.db, summary, target.id);
       if (knownBefore) updated += 1;
       else created += 1;
@@ -247,14 +248,3 @@ function fakeJdFor(job: Job): string {
   ].join("\n");
 }
 
-function canonicalUrlOf(url: string): string {
-  try {
-    const parsed = new URL(url);
-    parsed.hash = "";
-    parsed.search = "";
-    parsed.pathname = parsed.pathname.replace(/\/+$/, "") || "/";
-    return `${parsed.protocol}//${parsed.host.toLowerCase()}${parsed.pathname}`.toLowerCase();
-  } catch {
-    return url.trim().toLowerCase();
-  }
-}

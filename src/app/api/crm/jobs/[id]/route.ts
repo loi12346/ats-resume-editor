@@ -8,9 +8,20 @@ export const dynamic = "force-dynamic";
 export async function GET(_request: Request, context: { params: Promise<{ id: string }> }) {
   const service = getCrmService();
   const { id } = await context.params;
-  const detail = service.getJobDetail(Number(id));
-  if (!detail) {
-    return NextResponse.json({ error: `Job ${id} not found` }, { status: 404 });
+  const jobId = Number(id);
+  if (!Number.isInteger(jobId)) {
+    return NextResponse.json({ error: `Invalid job id: ${id}` }, { status: 400 });
   }
-  return NextResponse.json(detail);
+  try {
+    const detail = service.getJobDetail(jobId);
+    if (!detail) {
+      return NextResponse.json({ error: `Job ${id} not found` }, { status: 404 });
+    }
+    return NextResponse.json(detail);
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Job detail failed" },
+      { status: 500 },
+    );
+  }
 }

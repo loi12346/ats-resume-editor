@@ -256,7 +256,7 @@ export function findJobByIdentity(
  * Strips volatile query/hash parts so the same posting reached via different
  * tracking URLs normalizes to one canonical identity.
  */
-function normalizeCanonicalUrl(url: string): string {
+export function normalizeCanonicalUrl(url: string): string {
   try {
     const parsed = new URL(url);
     parsed.hash = "";
