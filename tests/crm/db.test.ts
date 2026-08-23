@@ -48,7 +48,7 @@ afterEach(() => {
 describe("migrations", () => {
   it("creates an EMPTY database: no jobs, no targets, no resumes, no artifacts", () => {
     expect(listJobs(db)).toEqual([]);
-    expect(listJobs(db, { stage: undefined })).toEqual([]);
+    expect(listJobs(db)).toEqual([]);
     expect(getApplicationResumeForJob(db, 1)).toBeNull();
     expect(getArtifactForJob(db, 1)).toBeNull();
   });

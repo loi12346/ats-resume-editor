@@ -339,7 +339,7 @@ export function upsertJobFromRefill(
       now,
     );
   markSearchTargetRan(db, searchTargetId);
-  return mapJob(getJobRow(db, result.lastInsertRowid)!);
+  return mapJob(getJobRow(db, result.lastInsertRowid as number)!);
 }
 
 export function setJobStage(db: CrmDatabase, id: number, stage: JobStage): Job {
