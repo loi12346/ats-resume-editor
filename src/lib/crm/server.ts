@@ -1,3 +1,4 @@
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 import { FakeBrowserSource, FakeTailoringAgent } from "./adapters";
@@ -23,6 +24,9 @@ function createCrmService(): CrmService {
   const artifactsDir =
     process.env.CRM_ARTIFACTS_DIR ?? join(dataDir, "artifacts");
   const fontsDir = process.env.CRM_FONTS_DIR ?? join(process.cwd(), "public");
+  // SQLite does not create parent directories; the app owns its data layout.
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(artifactsDir, { recursive: true });
   return new CrmService({
     dataDir,
     artifactsDir,

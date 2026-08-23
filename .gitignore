@@ -9,3 +9,10 @@ data/
 *.tsbuildinfo
 
 .vercel
+
+# CRM runtime state + test artifacts
+.crm-data/
+test-results/
+playwright-report/
+.DS_Store
+**/.DS_Store
